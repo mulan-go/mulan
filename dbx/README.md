@@ -152,6 +152,7 @@ type Config struct {
 	Pass    string
 	Name    string
 	Debug   bool
+	Trace   bool
 	Migrate bool
 }
 ```
@@ -166,6 +167,7 @@ type Config struct {
 | `Name`    | 覆盖 DSN 中的数据库名 |
 | `Args`    | 追加或覆盖查询参数    |
 | `Debug`   | 是否开启 GORM Debug   |
+| `Trace`   | 是否开启 SQL 追踪日志 |
 | `Migrate` | 是否启用自动迁移标记  |
 | `Conn`    | 连接池配置            |
 
@@ -173,17 +175,21 @@ type Config struct {
 
 ```go
 type ConnConfig struct {
-	Idle     int
-	Open     int
-	Lifetime int
+	Idle          int
+	Open          int
+	Lifetime      int
+	Retry         int
+	RetryInterval time.Duration
 }
 ```
 
-| 字段       | 说明                     |
-| ---------- | ------------------------ |
-| `Idle`     | 最大空闲连接数           |
-| `Open`     | 最大打开连接数           |
-| `Lifetime` | 连接最大复用时间，单位秒 |
+| 字段            | 说明                     |
+| --------------- | ------------------------ |
+| `Idle`          | 最大空闲连接数           |
+| `Open`          | 最大打开连接数           |
+| `Lifetime`      | 连接最大复用时间，单位秒 |
+| `Retry`         | 建连失败后的重试次数     |
+| `RetryInterval` | 每次重试的间隔时间       |
 
 ---
 
@@ -213,6 +219,24 @@ cfg := (&dbx.Config{
 	Parse()
 ```
 
+### 连接重试
+
+当数据库服务尚未就绪时，可以配置建连重试，避免应用启动即失败：
+
+```go
+cfg := &dbx.Config{
+	DSN: "mysql://root:123456@127.0.0.1:3306/mulan",
+	Conn: &dbx.ConnConfig{
+		Retry:         5,
+		RetryInterval: 3 * time.Second,
+	},
+}
+```
+
+- `Retry` 表示首次连接失败后的重试次数，总尝试次数为 `Retry + 1`
+- `RetryInterval` 表示两次尝试之间的等待时间，默认 `1s`
+- 默认不重试，与历史行为保持一致
+
 ### 自定义 GORM 配置
 
 ```go
@@ -235,7 +259,7 @@ func main() {
 		sqlite.Open(cfg.String()),
 		cfg,
 		&gorm.Config{
-			Logger: dbx.NewLogger(cfg.Debug),
+			Logger: dbx.NewLogger(cfg.Trace),
 		},
 	)
 	if err != nil {
@@ -247,6 +271,7 @@ func main() {
 ```
 
 > 如果你需要完全自定义驱动和 GORM 配置，建议直接使用 `dbx.New(...)`。  
+> 传入 `*gorm.Config` 时，它会被视为完整配置（不再强制叠加默认值）；若其中未指定 `Logger`，则自动使用 dbx 的日志器。  
 > 如果你只想按 `DSN` 自动识别数据库，建议使用 `dbx.Auto(...)`。
 
 ---
@@ -265,7 +290,7 @@ func main() {
 - 降低关系迁移带来的误操作风险
 - 让库项目默认行为更稳一些
 
-如果你的业务项目有特殊要求，建议自己传入 `gorm.Config` 做覆盖。
+如果你的业务项目有特殊要求，建议自己传入 `gorm.Config`。传入自定义配置后，`dbx.New(...)` 会以你的配置为准，默认值不再强制叠加（`Logger` 为空时仍会自动补上 dbx 日志器）。
 
 ---
 
@@ -311,11 +336,22 @@ cfg := &dbx.Config{
 }
 ```
 
-开启后会输出更详细的 SQL 日志，适合开发和排查问题。
+`Debug` 会调用 GORM 的 `db.Debug()`，在对应实例上输出详细 SQL。
+
+如果希望让日志器在**所有**会话上都输出 SQL 追踪日志，可以单独开启 `Trace`：
+
+```go
+cfg := &dbx.Config{
+	DSN:   "sqlite3://:memory:",
+	Trace: true,
+}
+```
+
+开启后 `NewLogger` 会将日志级别切到 `Info`，从而输出 SQL 追踪日志。
 
 ### 日志建议
 
-- 开发环境：可开启 `Debug`
+- 开发环境：可开启 `Debug` 或 `Trace`
 - 测试环境：按需开启
 - 生产环境：建议关闭详细 SQL 日志
 

@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/pflag"
 	"go.uber.org/zap"
@@ -19,15 +20,20 @@ func FlagSet(name string) *pflag.FlagSet {
 	fs.Int(name+".conn.idle", 20, "Database MaxIdleConns")
 	fs.Int(name+".conn.open", 250, "Database MaxOpenConns")
 	fs.Int(name+".conn.lifetime", 3600, "Database ConnMaxLifetime")
+	fs.Int(name+".conn.retry", 0, "Database Connect Retry Count")
+	fs.Duration(name+".conn.retry-interval", time.Second, "Database Connect Retry Interval")
+	fs.Bool(name+".trace", false, "Database Trace Log")
 	fs.Bool(name+".migrate", false, "Database Auto Migrate")
 	return fs
 }
 
 type (
 	ConnConfig struct {
-		Idle     int `json:"idle" yaml:"idle"`
-		Open     int `json:"open" yaml:"open"`
-		Lifetime int `json:"lifetime" yaml:"lifetime"`
+		Idle          int           `json:"idle" yaml:"idle"`
+		Open          int           `json:"open" yaml:"open"`
+		Lifetime      int           `json:"lifetime" yaml:"lifetime"`
+		Retry         int           `json:"retry" yaml:"retry"`
+		RetryInterval time.Duration `json:"retry_interval" yaml:"retry_interval"`
 	}
 	Config struct {
 		_url   *url.URL
@@ -40,6 +46,7 @@ type (
 		Pass    string            `json:"pass" yaml:"pass"`
 		Name    string            `json:"name" yaml:"name"`
 		Debug   bool              `json:"debug" yaml:"debug"`
+		Trace   bool              `json:"trace" yaml:"trace"`
 		Migrate bool              `json:"migrate" yaml:"migrate"`
 	}
 )

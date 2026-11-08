@@ -11,9 +11,6 @@ import (
 
 func Auto(cfg *Config) (*gorm.DB, error) {
 	cfg.Parse()
-	gormCfg := &gorm.Config{
-		Logger: NewLogger(cfg.Debug),
-	}
 	var dialector gorm.Dialector
 	switch cfg.scheme {
 	case "mysql":
@@ -22,7 +19,6 @@ func Auto(cfg *Config) (*gorm.DB, error) {
 			DefaultStringSize:      255,
 			DontSupportRenameIndex: true,
 		})
-		return New(dialector, cfg, gormCfg)
 	case "postgres":
 		dialector = postgres.New(postgres.Config{
 			DSN:                  cfg.String(),
@@ -33,5 +29,5 @@ func Auto(cfg *Config) (*gorm.DB, error) {
 	default:
 		return nil, errors.New("unsupported scheme: " + cfg.scheme)
 	}
-	return New(dialector, cfg, gormCfg)
+	return New(dialector, cfg)
 }
