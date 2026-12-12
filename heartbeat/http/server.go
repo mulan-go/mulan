@@ -155,7 +155,12 @@ func (h *Handler) Heartbeat() gin.HandlerFunc {
 			c.AbortWithStatusJSON(500, rsp.C(err))
 			return
 		}
-		count, _ := h.store.CountOnline(c.Request.Context())
+		count, err := h.store.CountOnline(c.Request.Context())
+		if err != nil {
+			// The heartbeat was already persisted. Only the optional count is unavailable.
+			h.log.Warn("Failed to count online clients", zap.Error(err))
+			count = 0
+		}
 		c.JSON(200, rsp.S(&core.HeartbeatRsp{
 			OK:        true,
 			Server:    h.serverInfo,
@@ -237,7 +242,12 @@ type ServerInfoRsp struct {
 // ServerInfoHandler 返回服务端信息 Handler
 func (h *Handler) ServerInfoHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		count, _ := h.store.CountOnline(c.Request.Context())
+		count, err := h.store.CountOnline(c.Request.Context())
+		if err != nil {
+			h.log.Error("Failed to count online clients", zap.Error(err))
+			c.AbortWithStatusJSON(500, rsp.C(err))
+			return
+		}
 		c.JSON(200, rsp.S(&ServerInfoRsp{
 			Server:        h.serverInfo,
 			OnlineClients: count,

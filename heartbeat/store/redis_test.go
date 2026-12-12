@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"sync"
@@ -30,6 +31,24 @@ func TestRedisStoreLifecycle(t *testing.T) {
 	}
 	if list, err := s.List(ctx); err != nil || len(list) != 3 {
 		t.Fatal(list, err)
+	}
+	expired, err := s.Get(ctx, "ordinary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired.LastHeartbeat = time.Now().Add(-time.Minute)
+	encoded, err := json.Marshal(expired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Set(ctx, s.key("ordinary"), encoded, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if online, err := s.ListOnline(ctx); err != nil || len(online) != 2 {
+		t.Fatal(online, err)
+	}
+	if n, err := s.CountOnline(ctx); err != nil || n != 2 {
+		t.Fatal(n, err)
 	}
 	var wg sync.WaitGroup
 	for _, k := range []string{"a", "b", "c", "d"} {

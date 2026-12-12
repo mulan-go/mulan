@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
+	"sync"
 
 	"go.uber.org/zap"
-	"golang.org/x/sync/errgroup"
+
+	"github.com/mulan-go/mulan/app/service"
 )
 
 func (app *App) Serve() error {
@@ -31,23 +34,29 @@ func (app *App) startServices() <-chan error {
 }
 
 func (app *App) Close() error {
-	wg := errgroup.Group{}
-	for _, srv := range app.srvs {
-		if app.debug > 0 {
-			app.log.Debug("Closing service", zap.String("name", reflect.TypeOf(srv).String()))
-		}
-		wg.Go(srv.Close)
-	}
-	return wg.Wait()
+	return app.stopServices("Closing service", service.Servicer.Close)
 }
 
 func (app *App) Shutdown(ctx context.Context) error {
-	wg := errgroup.Group{}
-	for _, srv := range app.srvs {
+	return app.stopServices("Shutting down service", func(srv service.Servicer) error {
+		return srv.Shutdown(ctx)
+	})
+}
+
+func (app *App) stopServices(message string, stop func(service.Servicer) error) error {
+	var wg sync.WaitGroup
+	// Preserve all errors in registration order, regardless of completion order.
+	errs := make([]error, len(app.srvs))
+	for i, srv := range app.srvs {
 		if app.debug > 0 {
-			app.log.Debug("Shutting down service", zap.String("name", reflect.TypeOf(srv).String()))
+			app.log.Debug(message, zap.String("name", reflect.TypeOf(srv).String()))
 		}
-		wg.Go(func() error { return srv.Shutdown(ctx) })
+		wg.Go(func() { errs[i] = stop(srv) })
 	}
-	return wg.Wait()
+	wg.Wait()
+	errs = slices.DeleteFunc(errs, func(err error) bool { return err == nil })
+	if len(errs) == 1 {
+		return errs[0]
+	}
+	return errors.Join(errs...)
 }

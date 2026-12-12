@@ -30,7 +30,7 @@ func newCaptcha(w, h int) *captcha {
 
 // fillBkg 填充背景色
 func (img *captcha) fillBkg(c color.Color) *captcha {
-	draw.Draw(img, img.Bounds(), image.NewUniform(c), image.Point{}, draw.Over)
+	draw.Draw(img.RGBA, img.Bounds(), image.NewUniform(c), image.Point{}, draw.Over)
 	return img
 }
 
@@ -47,7 +47,7 @@ func (img *captcha) distort(_ /* deg */ int) *captcha {
 // drawText 绘制文本
 func (img *captcha) drawText(text string, fontSize int, fontFace font.Face, front color.Color) *captcha {
 	drawer := &font.Drawer{
-		Dst:  img,
+		Dst:  img.RGBA,
 		Src:  image.NewUniform(front),
 		Face: fontFace,
 		Dot:  fixed.P(0, fontSize),
@@ -60,7 +60,8 @@ func (img *captcha) drawText(text string, fontSize int, fontFace font.Face, fron
 	// 字符串垂直居中
 	imgH := fixed.I(img.height)
 	intervalY := max(0, int32(imgH-m.Height))
-	baseY := (imgH - b.Max.Y - b.Min.Y) / 2
+	// BoundString reports coordinates relative to the image, including the initial dot.
+	baseY := drawer.Dot.Y + (imgH-b.Max.Y-b.Min.Y)/2
 	// 绘制每个字符
 	for _, c := range text {
 		drawer.Dot.Y = baseY + fixed.Int26_6(rand.Int31n(intervalY+1)-intervalY/2)
@@ -129,7 +130,7 @@ func (img *captcha) drawLine(x0, y0, x1, y1 int, c color.Color) *captcha {
 // drawPoints 绘制干扰点
 func (img *captcha) drawPoints(n int) *captcha {
 	for range n {
-		img.Set(rand.Intn(img.width), rand.Intn(img.height), randColor())
+		img.SetRGBA(rand.Intn(img.width), rand.Intn(img.height), randColor())
 	}
 	return img
 }

@@ -42,19 +42,22 @@ func (c *Conn) Send(msg *core.WSMessage) error {
 	if err != nil {
 		return err
 	}
+	c.enqueue(data)
+	return nil
+}
 
+func (c *Conn) enqueue(data []byte) bool {
 	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
 	if c.closed {
-		c.closeMu.Unlock()
-		return nil
+		return false
 	}
-	c.closeMu.Unlock()
 
 	select {
 	case c.sendCh <- data:
-		return nil
+		return true
 	default:
-		return nil // 缓冲区满则丢弃
+		return false
 	}
 }
 
@@ -132,12 +135,12 @@ type Hub struct {
 	clientsMu  sync.RWMutex
 	runOnce    sync.Once
 	stopOnce   sync.Once
-	broadcast  chan *core.WSMessage // 广播通道
+	broadcast  chan []byte // 已序列化的广播消息
 	store      core.Store
 	serverInfo *core.ServerInfo
 	log        *zap.Logger
 	stopCh     chan struct{}
-	wg         sync.WaitGroup
+	done       chan struct{}
 
 	// 回调
 	onClientJoin  func(clientID string)
@@ -148,11 +151,12 @@ type Hub struct {
 func NewHub(store core.Store, serverInfo *core.ServerInfo) *Hub {
 	return &Hub{
 		clients:    make(map[string]*Conn),
-		broadcast:  make(chan *core.WSMessage, 256),
+		broadcast:  make(chan []byte, 256),
 		store:      store,
 		serverInfo: serverInfo,
 		log:        zap.L().Named("ws-hub"),
 		stopCh:     make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 }
 
@@ -176,11 +180,12 @@ func (h *Hub) OnClientLeave(fn func(clientID string)) *Hub {
 
 // Run 运行 Hub
 func (h *Hub) Run() {
-	h.runOnce.Do(func() { h.wg.Go(h.runLoop) })
+	h.runOnce.Do(func() { go h.runLoop() })
 }
 
 // runLoop 主循环
 func (h *Hub) runLoop() {
+	defer close(h.done)
 	for {
 		select {
 		case msg := <-h.broadcast:
@@ -312,28 +317,31 @@ func (h *Hub) handlePing(conn *Conn) {
 }
 
 // broadcastToAll 广播到所有客户端
-func (h *Hub) broadcastToAll(msg *core.WSMessage) {
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return
-	}
-
+func (h *Hub) broadcastToAll(data []byte) {
 	h.clientsMu.RLock()
 	defer h.clientsMu.RUnlock()
 
 	for _, conn := range h.clients {
-		select {
-		case conn.sendCh <- data:
-		default:
-			// 缓冲区满，跳过
-		}
+		conn.enqueue(data)
 	}
 }
 
 // Broadcast 广播消息
 func (h *Hub) Broadcast(msg *core.WSMessage) {
 	select {
-	case h.broadcast <- msg:
+	case <-h.stopCh:
+		return
+	default:
+	}
+	// Take the snapshot before returning. Callers can reuse the payload
+	// while the hub delivers the same bytes to all subscribers.
+	data, err := json.Marshal(msg)
+	if err != nil {
+		h.log.Warn("Failed to encode broadcast", zap.Error(err))
+		return
+	}
+	select {
+	case h.broadcast <- data:
 	default:
 	}
 }
@@ -369,7 +377,7 @@ func (h *Hub) BroadcastClients() {
 	})
 }
 
-// SendTo 发送给指定客户端
+// SendTo 将消息加入指定客户端的发送队列。连接不可用或队列已满时返回 false。
 func (h *Hub) SendTo(clientID string, msg *core.WSMessage) bool {
 	h.clientsMu.RLock()
 	conn, ok := h.clients[clientID]
@@ -379,7 +387,8 @@ func (h *Hub) SendTo(clientID string, msg *core.WSMessage) bool {
 		return false
 	}
 
-	return conn.Send(msg) == nil
+	data, err := json.Marshal(msg)
+	return err == nil && conn.enqueue(data)
 }
 
 // ClientCount 获取连接数
@@ -415,9 +424,13 @@ func (h *Hub) closeAllClients() {
 	}
 }
 
-// Stop 停止 Hub
-func (h *Hub) Stop() {
+func (h *Hub) requestStop() {
 	h.Run()
 	h.stopOnce.Do(func() { close(h.stopCh) })
-	h.wg.Wait()
+}
+
+// Stop 停止 Hub
+func (h *Hub) Stop() {
+	h.requestStop()
+	<-h.done
 }

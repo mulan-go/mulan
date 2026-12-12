@@ -8,31 +8,14 @@ import (
 // SessionPool Session对象池，减少内存分配
 var sessionPool = sync.Pool{
 	New: func() any {
-		return &Session{
-			keyPrefix: DefaultKeyPrefix,
-			maxAge:    DefaultMaxAge,
-		}
+		return &Session{}
 	},
 }
 
 // getSession 从池中获取Session
 func getSession(ctx context.Context, store Store, data Data, maxAge ...int) *Session {
 	s := sessionPool.Get().(*Session)
-	// 重置Session状态
-	s.ctx = ctx
-	s.store = store
-	s.data = data
-	s.token = data.Token()
-	s.loaded = false
-	s.IsNil = true
-	s.secure = false
-	s.httpOnly = true
-	if len(maxAge) > 0 {
-		s.maxAge = maxAge[0]
-	} else {
-		s.maxAge = DefaultMaxAge
-	}
-	_ = s.Data()
+	s.init(ctx, store, data, maxAge...)
 	return s
 }
 
@@ -42,7 +25,6 @@ func putSession(s *Session) {
 	s.store = nil
 	s.data = nil
 	s.token = ""
-	s.loaded = false
 	sessionPool.Put(s)
 }
 

@@ -18,7 +18,32 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	authoidc "github.com/mulan-go/mulan/auth/oidc"
 	"github.com/mulan-go/mulan/auth/session"
+	xoauth2 "golang.org/x/oauth2"
 )
+
+func TestOIDCLoginOptionsStayIsolated(t *testing.T) {
+	provider := newFakeOIDCProvider(t)
+	defer provider.close()
+	router, client := newOIDCRouter(t, provider)
+	options := make([]xoauth2.AuthCodeOption, 2)
+	options[0] = xoauth2.SetAuthURLParam("prompt", "login")
+	router.GET("/custom-login", client.LoginHandler(options[:1]...))
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/custom-login", nil))
+			location, err := url.Parse(w.Header().Get("Location"))
+			if err != nil || location.Query().Get("prompt") != "login" || location.Query().Get("nonce") == "" {
+				t.Error("login request lost options")
+			}
+		})
+	}
+	wg.Wait()
+	if options[1] != nil {
+		t.Fatal("request-specific option was written into the caller's slice")
+	}
+}
 
 const oidcCookieSecret = "abcdef0123456789abcdef0123456789"
 

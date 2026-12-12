@@ -1,6 +1,7 @@
 package oidc
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -134,7 +135,8 @@ func (a *Authenticator) AuthorizationURL(c *gin.Context, returnTo string, option
 	if err != nil {
 		return "", err
 	}
-	options = append(options, xoauth2.SetAuthURLParam("nonce", nonce))
+	// Handlers may share options across requests, so never append into their backing array.
+	options = append(options[:len(options):len(options)], xoauth2.SetAuthURLParam("nonce", nonce))
 	return a.flow.AuthorizationURL(c, &authoauth2.AuthorizationRequest{
 		ReturnTo: returnTo,
 		Nonce:    nonce,
@@ -168,7 +170,7 @@ func (a *Authenticator) Authenticate(c *gin.Context) (*Identity, error) {
 	}
 	idToken, err := a.verifier.Verify(ctx, rawIDToken)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidIDToken, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidIDToken, err)
 	}
 	if result.Nonce == "" || idToken.Nonce == "" || subtle.ConstantTimeCompare([]byte(result.Nonce), []byte(idToken.Nonce)) != 1 {
 		return nil, ErrInvalidNonce
@@ -187,7 +189,7 @@ func (a *Authenticator) Authenticate(c *gin.Context) (*Identity, error) {
 	if a.config.FetchUserInfo {
 		userInfo, err := a.provider.UserInfo(ctx, xoauth2.StaticTokenSource(result.Token))
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrUserInfo, err)
+			return nil, fmt.Errorf("%w: %w", ErrUserInfo, err)
 		}
 		if userInfo.Subject == "" || subtle.ConstantTimeCompare([]byte(userInfo.Subject), []byte(idToken.Subject)) != 1 {
 			return nil, fmt.Errorf("%w: subject does not match ID token", ErrUserInfo)
@@ -218,7 +220,7 @@ func decodeUserInfoClaims(userInfo *gooidc.UserInfo) (map[string]any, error) {
 
 func decodeClaims(raw []byte) (map[string]any, error) {
 	claims := make(map[string]any)
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	if err := decoder.Decode(&claims); err != nil {
 		return nil, err

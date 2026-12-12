@@ -240,8 +240,16 @@ func (s *Server) broadcastLoop() {
 
 // Shutdown 优雅关闭
 func (s *Server) Shutdown(ctx context.Context) error {
-	s.hub.Stop()
-	return s.httpServer.Shutdown(ctx)
+	s.hub.requestStop()
+	if err := s.httpServer.Shutdown(ctx); err != nil {
+		return err
+	}
+	select {
+	case <-s.hub.done:
+	case <-ctx.Done():
+	}
+	// Cancellation wins if cleanup and cancellation are both complete.
+	return ctx.Err()
 }
 
 // Close 关闭服务

@@ -57,16 +57,12 @@ func (s *RedisStore) Get(ctx context.Context, token string) (Data, error) {
 }
 
 func (s *RedisStore) Save(ctx context.Context, v Data, lifetime ...time.Duration) error {
-	token := v.Token()
-	if token == "" {
-		token = v.New()
-	}
-
-	key := s.getKey(token)
+	data := dataForSave(v)
+	key := s.getKey(data.Token())
 	expiration := s.calculateExpireTime(lifetime...)
 
 	pipe := s.client.TxPipeline()
-	pipe.HSet(ctx, key, copyData(v))
+	pipe.HSet(ctx, key, data)
 	if expiration > 0 {
 		pipe.PExpire(ctx, key, expiration)
 	} else {

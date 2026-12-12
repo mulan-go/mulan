@@ -57,7 +57,7 @@ func drawRect(fr fixed.Rectangle26_6) (x, y, width, height int) {
 	return 0, 0, int(fr.Max.X+fr.Min.X) >> 6, int(fr.Max.Y+fr.Min.Y)>>6 + 1
 }
 
-func randColor() color.Color {
+func randColor() color.RGBA {
 	buf := make([]byte, 4)
 	crand.Read(buf)
 	return color.RGBA{buf[0], buf[1], buf[2], 0xff}

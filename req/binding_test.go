@@ -3,6 +3,7 @@ package req_test
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -79,7 +80,10 @@ func TestBind(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/u/123?info=hello,world", bytes.NewBufferString(`{"name": "test"}`))
 	r.Header.Set("Content-Type", "application/json")
 	router.ServeHTTP(w, r)
-	t.Log(w.Body.String())
+	var got User
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 || got != (User{ID: 123, Name: "test", Info: "hello,world"}) {
+		t.Fatalf("status %d, body %s, err %v", w.Code, w.Body.String(), err)
+	}
 }
 
 type pageReq struct {
@@ -141,14 +145,43 @@ func BenchmarkBind(b *testing.B) {
 	router := gin.New()
 	router.POST("/u/:id", func(c *gin.Context) {
 		var obj User
-		req.Bind(c, &obj)
+		if err := req.Bind(c, &obj); err != nil || obj.ID != 123 || obj.Name != "test" || obj.Info != "test" {
+			b.Fatalf("bind = %+v, %v", obj, err)
+		}
 	})
 	w := httptest.NewRecorder()
-	buf := bytes.NewBufferString(`{"name": "test"}`)
-	r := httptest.NewRequest(http.MethodPost, "/u/123?info=test", buf)
+	body := []byte(`{"name": "test"}`)
+	buf := bytes.NewReader(body)
+	r := httptest.NewRequest(http.MethodPost, "/u/123?info=test", io.NopCloser(buf))
 	r.Header.Set("Content-Type", "application/json")
 
+	b.ReportAllocs()
 	for b.Loop() {
+		buf.Reset(body)
 		router.ServeHTTP(w, r)
+	}
+}
+
+func BenchmarkBindQuery(b *testing.B) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	r := httptest.NewRequest(http.MethodGet, "/?page=3", nil)
+	b.ReportAllocs()
+	for b.Loop() {
+		reqCopy := *r
+		c.Request = &reqCopy
+		var input pageReq
+		if err := req.Bind(c, &input); err != nil || input.Page != 3 || input.Size != 20 {
+			b.Fatalf("bind = %+v, %v", input, err)
+		}
+	}
+}
+
+func BenchmarkApplyDefaults(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		var input pageReq
+		if err := req.ApplyDefaults(&input); err != nil || input.Page != 7 || input.Size != 20 {
+			b.Fatalf("defaults = %+v, %v", input, err)
+		}
 	}
 }

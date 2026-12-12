@@ -3,80 +3,40 @@ package equation
 import (
 	"fmt"
 	"image/png"
-	"math"
-	"math/rand"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/mulan-go/mulan/captcha/core"
 )
 
-func TestEquationDraw(t *testing.T) {
-	c := NewEquation(2)
-	_, d, _ := c.Draw()
-	fmt.Printf("%+v\n", d)
-	_, d, _ = c.Draw()
-	fmt.Printf("%+v\n", d)
-	_, d, _ = c.Draw()
-	fmt.Printf("%+v\n", d)
-	_, d, _ = c.Draw()
-	fmt.Printf("%+v\n", d)
-	_, d, _ = c.Draw()
-	fmt.Printf("%+v\n", d)
-	_, d, _ = c.Draw()
-	fmt.Printf("%+v\n", d)
-	_, d, _ = c.Draw()
-	fmt.Printf("%+v\n", d)
-}
-
-func TestEquationMethodAdd(t *testing.T) {
-	bit := 2
-	minNum := int64(math.Pow10(bit - 1))
-	// left + right = result
-	int63n := core.BitNumInt63n(bit)
-	for range 20 {
-		resultNum := int63n()
-		for resultNum < minNum*2 {
-			resultNum = int63n()
+func TestEquationGenerator(t *testing.T) {
+	for _, digits := range []int{1, 2, 9, 10, 18, 19, 32} {
+		generate := NewEquation(digits).Generator
+		for range 64 {
+			expr, answer := generate()
+			if len(expr) != 2*digits+1 || expr[0] == '0' || expr[digits+1] == '0' {
+				t.Fatalf("wrong operands for %d digits: %s", digits, expr)
+			}
+			x, okX := new(big.Int).SetString(expr[:digits], 10)
+			y, okY := new(big.Int).SetString(expr[digits+1:], 10)
+			if !okX || !okY {
+				t.Fatalf("invalid operands: %q", expr)
+			}
+			want := new(big.Int)
+			switch expr[digits] {
+			case '+':
+				want.Add(x, y)
+			case '-':
+				want.Sub(x, y)
+			case '*':
+				want.Mul(x, y)
+			default:
+				t.Fatalf("invalid expression: %q", expr)
+			}
+			if want.String() != answer || want.Sign() <= 0 || (expr[digits] != '*' && len(answer) != digits) {
+				t.Fatalf("%s = %s, want %s", expr, answer, want)
+			}
 		}
-		var left, right int64
-		for left < minNum || right < minNum {
-			left = rand.Int63n(resultNum-minNum) + minNum
-			right = resultNum - left
-		}
-		fmt.Printf("%d + %d = %d\n", left, right, resultNum)
-	}
-}
-
-func TestEquationMethodSub(t *testing.T) {
-	bit := 2
-	minNum := int64(math.Pow10(bit - 1))
-	var resultNum int64
-	int63n := core.BitNumInt63n(bit)
-	// left - right = result
-	for range 20 {
-		var left, right int64
-		for left < minNum*2 {
-			left = int63n()
-		}
-		for resultNum < minNum || right < minNum {
-			resultNum = rand.Int63n(left-minNum) + minNum
-			right = left - resultNum
-		}
-		fmt.Printf("%d - %d = %d\n", left, right, resultNum)
-	}
-}
-
-func TestEquationMethodMul(t *testing.T) {
-	bit := 2
-	var resultNum int64
-	int63n := core.BitNumInt63n(bit)
-	// left * right = result
-	for range 20 {
-		var left, right = int63n(), int63n()
-		resultNum = left * right
-		fmt.Printf("%d * %d = %d\n", left, right, resultNum)
 	}
 }
 

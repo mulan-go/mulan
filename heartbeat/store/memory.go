@@ -101,16 +101,19 @@ func (s *MemoryStore) Heartbeat(ctx context.Context, clientID string, metadata m
 		if !ok {
 			return core.ErrClientNotFound
 		}
-		next := cloneClient(current.(*core.ClientInfo))
+		// Published snapshots are immutable. Copy the map only when updating it.
+		next := *current.(*core.ClientInfo)
 		next.LastHeartbeat = time.Now()
 		next.Status = core.StatusOnline
 		if len(metadata) > 0 {
 			if next.Metadata == nil {
-				next.Metadata = make(map[string]string)
+				next.Metadata = make(map[string]string, len(metadata))
+			} else {
+				next.Metadata = maps.Clone(next.Metadata)
 			}
 			maps.Copy(next.Metadata, metadata)
 		}
-		if s.clients.CompareAndSwap(clientID, current, next) {
+		if s.clients.CompareAndSwap(clientID, current, &next) {
 			return nil
 		}
 	}
@@ -152,11 +155,11 @@ func (s *MemoryStore) ListOnline(ctx context.Context) ([]*core.ClientInfo, error
 	}
 
 	var clients []*core.ClientInfo
-	timeout := s.cfg.DefaultTimeout
+	now := time.Now()
 
 	s.clients.Range(func(_, value interface{}) bool {
 		client := value.(*core.ClientInfo)
-		if !client.IsExpired(timeout) {
+		if now.Sub(client.LastHeartbeat) <= s.cfg.DefaultTimeout {
 			clients = append(clients, cloneClient(client))
 		}
 		return true
@@ -187,11 +190,11 @@ func (s *MemoryStore) CountOnline(ctx context.Context) (int, error) {
 	}
 
 	count := 0
-	timeout := s.cfg.DefaultTimeout
+	now := time.Now()
 
 	s.clients.Range(func(_, value interface{}) bool {
 		client := value.(*core.ClientInfo)
-		if !client.IsExpired(timeout) {
+		if now.Sub(client.LastHeartbeat) <= s.cfg.DefaultTimeout {
 			count++
 		}
 		return true
@@ -207,8 +210,9 @@ func (s *MemoryStore) Cleanup(ctx context.Context, timeout time.Duration) (int, 
 	}
 
 	cleaned := 0
+	now := time.Now()
 	s.clients.Range(func(key, value any) bool {
-		if value.(*core.ClientInfo).IsExpired(timeout) && s.clients.CompareAndDelete(key, value) {
+		if now.Sub(value.(*core.ClientInfo).LastHeartbeat) > timeout && s.clients.CompareAndDelete(key, value) {
 			cleaned++
 		}
 		return true

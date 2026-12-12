@@ -248,7 +248,7 @@ func BenchmarkConcurrentSessions(b *testing.B) {
 
 	// 创建100个session
 	sessions := make([]*session.Session, 100)
-	for i := range b.N {
+	for i := range sessions {
 		data := &session.DefaultData{Token_: fmt.Sprintf("token_%d", i)}
 		data.SetID(uint64(i))
 		data.SetAccount(fmt.Sprintf("user_%d", i))

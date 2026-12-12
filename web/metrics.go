@@ -1,7 +1,6 @@
 package web
 
 import (
-	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -30,7 +29,7 @@ var metricsMiddleware = sync.OnceValue(func() gin.HandlerFunc {
 	seen := bloom.NewBloomFilter()
 	var mu sync.Mutex
 	return func(c *gin.Context) {
-		if slices.Contains(loggerSkipPaths, c.Request.URL.Path) {
+		if isDiagnosticPath(c.Request.URL.Path) {
 			c.Next()
 			return
 		}
@@ -58,6 +57,5 @@ var metricsMiddleware = sync.OnceValue(func() gin.HandlerFunc {
 })
 
 func registerMetrics(engine *gin.Engine) {
-	engine.Use(metricsMiddleware())
 	engine.GET("/metrics", gin.WrapH(promhttp.Handler()))
 }

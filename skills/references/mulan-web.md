@@ -180,14 +180,18 @@ func (s *Service) Engine() *gin.Engine
 
 在非回环地址启用 `Pprof` 或 `Metrics` 时，服务会记录警告并跳过相应路由。
 
+应用注册的路由优先。根目录的 `GET /*path` 会接管包括健康检查在内的全部默认 GET 路径。若业务路由与内置 pprof 的方法和路径冲突，服务会跳过整组内置 pprof 路由。独立的 `GET /pprof/custom` 可以和内置路由共存。
+
 ### 请求日志默认跳过路径
 
 默认会跳过这些路径的请求日志：
 
 - `/health`
+- `/healthz`
+- `/ready`
 - `/version`
 - `/metrics`
-- `/pprof`
+- `/pprof` 及其子路径
 
 同时会跳过这些方法：
 

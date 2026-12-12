@@ -47,14 +47,7 @@ func NewRandom(count int, letterType LetterType, opts ...core.Option) *Random {
 	if count <= 0 {
 		count = 6
 	}
-	c := core.DefaultCaptcha().
-		Options(
-			append(
-				opts,
-				core.WithGenerator(
-					randomGenerator(count, letterType),
-				),
-			)...,
-		).Init()
+	c := core.DefaultCaptcha().Options(opts...).
+		Options(core.WithGenerator(randomGenerator(count, letterType))).Init()
 	return &Random{Captcha: c}
 }

@@ -4,7 +4,52 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"sync"
 )
+
+// Cache only immutable metadata and scalar values, never a request's pointers.
+type defaultField struct {
+	index int
+	value reflect.Value
+	err   error
+}
+
+var defaultsByType sync.Map // reflect.Type -> []defaultField
+
+func defaultsFor(t reflect.Type) []defaultField {
+	if cached, ok := defaultsByType.Load(t); ok {
+		return cached.([]defaultField)
+	}
+	var fields []defaultField
+	for i := range t.NumField() {
+		sf := t.Field(i)
+		if !sf.IsExported() {
+			continue
+		}
+		typ := sf.Type
+		if typ.Kind() == reflect.Pointer {
+			typ = typ.Elem()
+		}
+		tag := sf.Tag.Get("default")
+		if tag == "" {
+			if typ.Kind() == reflect.Struct {
+				fields = append(fields, defaultField{index: i})
+			}
+			continue
+		}
+		if sf.Type.Kind() == reflect.Pointer && typ.Kind() == reflect.Struct {
+			continue
+		}
+		value := reflect.New(typ).Elem()
+		err := setScalarDefault(value, tag)
+		if err != nil {
+			err = fmt.Errorf("%s: %w", sf.Name, err)
+		}
+		fields = append(fields, defaultField{index: i, value: value, err: err})
+	}
+	defaultsByType.Store(t, fields)
+	return fields
+}
 
 // ApplyDefaults 根据结构体字段的 `default` tag 为零值字段填充默认值。
 // 在 Bind / ShouldBind 中于校验前自动调用；也可在手动绑定后单独调用。
@@ -12,75 +57,52 @@ func ApplyDefaults(obj any) error {
 	if obj == nil {
 		return nil
 	}
-	v := reflect.ValueOf(obj)
-	return applyDefaults(v)
+	return applyDefaults(reflect.ValueOf(obj), nil)
 }
 
-func applyDefaults(v reflect.Value) error {
+func applyDefaults(v reflect.Value, seen map[reflect.Value]bool) error {
 	for v.Kind() == reflect.Pointer {
 		if v.IsNil() {
 			return nil
 		}
 		v = v.Elem()
 	}
-	if v.Kind() != reflect.Struct {
+	if v.Kind() != reflect.Struct || !v.CanSet() {
 		return nil
 	}
-	t := v.Type()
-	for i := range v.NumField() {
-		sf := t.Field(i)
-		field := v.Field(i)
-		if !field.CanSet() {
-			continue
-		}
-		tag := sf.Tag.Get("default")
-		if tag == "" {
-			switch field.Kind() {
-			case reflect.Struct:
-				if err := applyDefaults(field); err != nil {
-					return err
+	for _, plan := range defaultsFor(v.Type()) {
+		field := v.Field(plan.index)
+		if !plan.value.IsValid() {
+			if field.Kind() == reflect.Pointer {
+				if field.IsNil() || seen[field.Elem()] {
+					continue
 				}
-			case reflect.Pointer:
-				if !field.IsNil() && field.Elem().Kind() == reflect.Struct {
-					if err := applyDefaults(field); err != nil {
-						return err
-					}
+				if seen == nil {
+					seen = make(map[reflect.Value]bool)
 				}
+				seen[field.Elem()] = true
+			}
+			if err := applyDefaults(field, seen); err != nil {
+				return err
 			}
 			continue
 		}
-		if err := setDefaultTaggedField(field, tag); err != nil {
-			return fmt.Errorf("%s: %w", sf.Name, err)
+		if field.Kind() == reflect.Pointer && !field.IsNil() {
+			field = field.Elem()
 		}
+		if !field.IsZero() {
+			continue
+		}
+		if plan.err != nil {
+			return plan.err
+		}
+		if field.Kind() == reflect.Pointer {
+			field.Set(reflect.New(field.Type().Elem()))
+			field = field.Elem()
+		}
+		field.Set(plan.value)
 	}
 	return nil
-}
-
-func setDefaultTaggedField(field reflect.Value, tag string) error {
-	switch field.Kind() {
-	case reflect.Pointer:
-		elemType := field.Type().Elem()
-		if elemType.Kind() == reflect.Struct {
-			return nil
-		}
-		need := field.IsNil()
-		if !need {
-			elem := field.Elem()
-			need = elem.IsZero()
-		}
-		if !need {
-			return nil
-		}
-		if field.IsNil() {
-			field.Set(reflect.New(elemType))
-		}
-		return setScalarDefault(field.Elem(), tag)
-	default:
-		if !field.IsZero() {
-			return nil
-		}
-		return setScalarDefault(field, tag)
-	}
 }
 
 func setScalarDefault(field reflect.Value, tag string) error {

@@ -16,17 +16,15 @@ const (
 )
 
 type Session struct {
-	store     Store
-	ctx       context.Context
-	data      Data
-	keyPrefix string
-	token     string
-	maxAge    int
-	secure    bool
-	httpOnly  bool
-	mu        sync.RWMutex
-	IsNil     bool
-	loaded    bool
+	store    Store
+	ctx      context.Context
+	data     Data
+	token    string
+	maxAge   int
+	secure   bool
+	httpOnly bool
+	mu       sync.RWMutex
+	IsNil    bool
 }
 
 func (s *Session) Token() string {
@@ -35,41 +33,39 @@ func (s *Session) Token() string {
 	return s.token
 }
 
-func (s *Session) SetMaxAge(v int)    { s.maxAge = v }
-func (s *Session) SetSecure(v bool)   { s.secure = v }
-func (s *Session) SetHttpOnly(v bool) { s.httpOnly = v }
-
-func (s *Session) ID() uint64               { return s.Data().ID() }
-func (s *Session) Account() string          { return s.Data().Account() }
-func (s *Session) State() uint16            { return s.Data().State() }
-func (s *Session) Roles() []string          { return s.Data().Roles() }
-func (s *Session) HasRole(role string) bool { return slices.Contains(s.Roles(), role) }
-
-// Data 获取session数据，首次调用时从store加载
-func (s *Session) Data() Data {
+func (s *Session) SetMaxAge(v int) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// 如果已经加载过，直接返回
-	if s.loaded {
-		return s.data
-	}
-
-	// 尝试从store加载数据
-	if s.token != "" {
-		if data, err := s.store.Get(s.ctx, s.token); err == nil {
-			s.data = data
-			s.loaded = true
-			s.IsNil = false
-			return s.data
-		}
-	}
-
-	// 如果没有token或者store中找不到，标记为已加载（使用当前空数据）
-	s.loaded = true
-	s.IsNil = true
-	return s.data
+	s.maxAge = v
+	s.mu.Unlock()
 }
+
+func (s *Session) SetSecure(v bool) {
+	s.mu.Lock()
+	s.secure = v
+	s.mu.Unlock()
+}
+
+func (s *Session) SetHttpOnly(v bool) {
+	s.mu.Lock()
+	s.httpOnly = v
+	s.mu.Unlock()
+}
+
+func (s *Session) ID() uint64      { return s.Data().ID() }
+func (s *Session) Account() string { return s.Data().Account() }
+func (s *Session) State() uint16   { return s.Data().State() }
+func (s *Session) Roles() []string { return s.Data().Roles() }
+func (s *Session) HasRole(role string) bool {
+	if d, ok := s.data.(*DefaultData); ok {
+		d.mu.RLock()
+		defer d.mu.RUnlock()
+		return slices.Contains(d.Roles_, role)
+	}
+	return slices.Contains(s.Roles(), role)
+}
+
+// Data 返回构造时加载的会话，Session 释放前不会替换该对象。
+func (s *Session) Data() Data { return s.data }
 
 // Clear 清空session并生成新token
 func (s *Session) Clear() error {
@@ -84,8 +80,8 @@ func (s *Session) Clear() error {
 	}
 
 	// 仅在后续 Save 成功时发布新会话。
-	s.token = s.data.Clear().New()
-	s.loaded = true
+	s.data.Clear()
+	s.token = issueToken(s.data)
 	s.IsNil = true
 	return nil
 }
@@ -111,7 +107,7 @@ func (s *Session) Save(lifetime ...time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.token == "" {
-		s.token = data.New()
+		s.token = issueToken(data)
 	}
 	if err := s.store.Save(s.ctx, data, lifetime...); err != nil {
 		return err
@@ -121,37 +117,52 @@ func (s *Session) Save(lifetime ...time.Duration) error {
 }
 
 func (s *Session) MarshalJSON() ([]byte, error) {
-	return json.Marshal(s.Data())
+	return json.Marshal(copyData(s.data))
 }
 
 func (s *Session) UnmarshalJSON(data []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if d, ok := s.data.(*DefaultData); ok {
+		// 先解码到独立副本，避免失败时写入部分字段，或与并发读取竞争。
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		next := d.snapshotLocked()
+		if err := json.Unmarshal(data, next); err != nil {
+			return err
+		}
+		d.ID_, d.Account_, d.State_ = next.ID_, next.Account_, next.State_
+		d.Token_, d.Roles_, d.Items_ = next.Token_, next.Roles_, next.Items_
+		s.token = next.Token_
+		return nil
+	}
 	if err := json.Unmarshal(data, s.data); err != nil {
 		return err
 	}
 	s.token = s.data.Token()
-	s.loaded = true
 	return nil
 }
 
 func NewSession(ctx context.Context, store Store, data Data, maxAge ...int) *Session {
-	s := &Session{
-		ctx:       ctx,
-		store:     store,
-		keyPrefix: DefaultKeyPrefix,
-		maxAge:    DefaultMaxAge,
-		secure:    false,
-		httpOnly:  true,
-		data:      data,
-		token:     data.Token(),
-		loaded:    false,
-		IsNil:     true,
-	}
+	s := &Session{}
+	s.init(ctx, store, data, maxAge...)
+	return s
+}
+
+func (s *Session) init(ctx context.Context, store Store, data Data, maxAge ...int) {
+	s.ctx, s.store, s.data = ctx, store, data
+	s.token = data.Token()
+	s.IsNil = true
+	s.secure, s.httpOnly = false, true
+	s.maxAge = DefaultMaxAge
 	if len(maxAge) > 0 {
 		s.maxAge = maxAge[0]
 	}
-	_ = s.Data()
-	return s
+	if s.token != "" {
+		if loaded, err := store.Get(ctx, s.token); err == nil && loaded != nil {
+			s.data = loaded
+			s.IsNil = false
+		}
+	}
 }

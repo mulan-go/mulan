@@ -18,11 +18,13 @@ import (
 const (
 	tokenRenewIncrement = 24 * time.Hour
 	tokenRetryInterval  = 5 * time.Second
+	minRetryInterval    = 250 * time.Millisecond
 )
 
 var (
 	vaultStd   *Vault
 	vaultStdMu sync.RWMutex
+	injectMu   sync.Mutex
 
 	ErrInvalidConfig  = errors.New("invalid vault config")
 	ErrNotInitClient  = errors.New("vault client is not initialized")
@@ -123,6 +125,13 @@ func (v *Vault) InjectContext(
 	if err != nil {
 		return err
 	}
+	// All instances write to the same global Viper map. Serialize each
+	// complete update, leaving the preceding network requests concurrent.
+	injectMu.Lock()
+	defer injectMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for key, value := range data {
 		viper.Set(key, value)
 	}
@@ -203,9 +212,11 @@ func (v *Vault) keepTokenAlive(ctx context.Context) {
 		var renewalDue <-chan time.Time
 		if retry && lease == failedLease {
 			delay := tokenRetryInterval
-			if lease != nil && lease.renewable {
+			if lease != nil {
+				// Retry short-lived leases before expiry, even if only login
+				// is allowed. Avoid halving the interval down to nanoseconds.
 				if remaining := time.Until(lease.expiresAt); remaining > 0 {
-					delay = min(delay, max(remaining/2, time.Nanosecond))
+					delay = min(delay, max(remaining/2, minRetryInterval))
 				}
 			}
 			timer = time.NewTimer(delay)
@@ -266,6 +277,16 @@ func (v *Vault) renewToken(ctx context.Context, lease *tokenLease) error {
 	defer v.unlockToken()
 	if v.lease != lease {
 		return nil
+	}
+	if lease != nil && !lease.expiresAt.IsZero() {
+		// Reserve time for a fallback login if renewal stalls.
+		remaining := time.Until(lease.expiresAt)
+		if remaining <= 0 {
+			return context.DeadlineExceeded
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, remaining/2)
+		defer cancel()
 	}
 	startedAt := time.Now()
 	secret, err := v.client.Auth().Token().RenewSelfWithContext(ctx, int(tokenRenewIncrement/time.Second))

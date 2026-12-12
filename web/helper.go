@@ -37,6 +37,10 @@ func ZapRequestID(c *gin.Context) zap.Field {
 	return zap.String("requestid", requestid.Get(c))
 }
 
+func isDiagnosticPath(path string) bool {
+	return slices.Contains(loggerSkipPaths, path) || strings.HasPrefix(path, "/pprof/")
+}
+
 func defaultLogger(gl ginzap.ZapLogger) gin.HandlerFunc {
 	return ginzap.GinzapWithConfig(gl, &ginzap.Config{
 		TimeFormat: time.RFC3339,
@@ -47,8 +51,7 @@ func defaultLogger(gl ginzap.ZapLogger) gin.HandlerFunc {
 			if c.Writer.Status() == http.StatusNotFound {
 				return true
 			}
-			path := c.Request.URL.Path
-			return slices.Contains(loggerSkipPaths, path) || strings.HasPrefix(path, "/pprof/")
+			return isDiagnosticPath(c.Request.URL.Path)
 		},
 		Context: func(c *gin.Context) []zap.Field {
 			fields := []zapcore.Field{

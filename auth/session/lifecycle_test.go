@@ -5,12 +5,46 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/mulan-go/mulan/auth/session"
 )
+
+func TestSessionJSONDoesNotPartiallyApplyInvalidFields(t *testing.T) {
+	s := session.NewSession(t.Context(), session.NewMemStore(), &session.DefaultData{ID_: 7})
+	if err := s.UnmarshalJSON([]byte(`{"id":9,"roles":false}`)); err == nil {
+		t.Fatal("malformed roles should fail to decode")
+	}
+	if s.ID() != 7 {
+		t.Fatal("failed decode changed the session")
+	}
+}
+
+func TestConcurrentSessionJSON(t *testing.T) {
+	s := session.NewSession(t.Context(), session.NewMemStore(), &session.DefaultData{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for i := range 100 {
+				s.SetID(uint64(i))
+				s.SetValues("item", i)
+				if err := s.UnmarshalJSON([]byte(`{"roles":["member"]}`)); err != nil {
+					t.Error(err)
+				}
+				if !s.HasRole("member") {
+					t.Error("lost role")
+				}
+				if _, err := s.MarshalJSON(); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
 
 type failedSaveStore struct{ session.Store }
 

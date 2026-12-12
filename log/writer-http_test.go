@@ -1,11 +1,13 @@
 package log
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,96 @@ import (
 
 	"go.uber.org/zap"
 )
+
+func TestLoggerSyncWithPipedStdout(t *testing.T) {
+	oldLogger, oldStdout := zap.L(), os.Stdout
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	defer zap.ReplaceGlobals(oldLogger)
+	os.Stdout = writer
+	defer func() { os.Stdout = oldStdout }()
+
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer service.Close()
+	logger, err := NewWithConfig(&Config{Adaptors: []string{service.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+	logger.Info("delivered")
+	if err := logger.Sync(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHTTPWriterRedirectPreservesPost(t *testing.T) {
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var delivered atomic.Bool
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/logs" {
+					http.Redirect(w, r, "/destination", status)
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil || r.Method != http.MethodPost || string(body) != "[1]" {
+					t.Errorf("redirect changed the request to %s %q: %v", r.Method, body, err)
+				}
+				delivered.Store(true)
+			}))
+			defer s.Close()
+			writer := testHTTPWriter(t, s.URL+"/logs")
+			if _, err := writer.Write([]byte("1")); err != nil {
+				t.Fatal(err)
+			}
+			err := writer.Sync()
+			want := status == 307 || status == 308
+			if (err == nil) != want || delivered.Load() != want {
+				t.Fatalf("delivered %t, sync error %v", delivered.Load(), err)
+			}
+		})
+	}
+}
+
+func BenchmarkHTTPWriterFullQueue(b *testing.B) {
+	w := &HTTPWriter{buffer: make(chan logEntry, 1)}
+	w.buffer <- logEntry{}
+	entry := bytes.Repeat([]byte("a"), 1024)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := w.Write(entry); err == nil {
+			b.Fatal("accepted entry into full queue")
+		}
+	}
+}
+
+type discardTransport struct{}
+
+func (discardTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r.Body.Close()
+	return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+}
+
+func BenchmarkHTTPWriterBatch(b *testing.B) {
+	w := &HTTPWriter{ctx: b.Context(), client: &http.Client{Transport: discardTransport{}}, url: "https://example.com/logs"}
+	entry := []byte(`{"msg":"` + strings.Repeat("a", 500) + "\"}\n")
+	batch := make([][]byte, 100)
+	for i := range batch {
+		batch[i] = entry
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := w.sendBatch(batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
 
 func TestInvalidAdaptorFailsInitialization(t *testing.T) {
 	old := zap.L()

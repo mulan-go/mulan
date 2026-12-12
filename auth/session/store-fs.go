@@ -81,16 +81,10 @@ func (s *FsStore) Get(ctx context.Context, token string) (Data, error) {
 }
 
 func (s *FsStore) Save(ctx context.Context, v Data, lifetime ...time.Duration) error {
-	token := v.Token()
-	if token == "" {
-		token = v.New()
-	}
-
+	v = dataForSave(v)
 	// 转换为 *DefaultData 类型以便 JSON 序列化
-	var defaultData *DefaultData
-	if d, ok := v.(*DefaultData); ok {
-		defaultData = d.snapshot()
-	} else {
+	defaultData, ok := v.(*DefaultData)
+	if !ok {
 		// 如果不是 *DefaultData 类型，创建一个新的并复制数据
 		defaultData = &DefaultData{}
 		defaultData.SetToken(v.Token())
@@ -125,7 +119,7 @@ func (s *FsStore) Save(ctx context.Context, v Data, lifetime ...time.Duration) e
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), s.getFilePath(token))
+	return os.Rename(tmp.Name(), s.getFilePath(defaultData.Token()))
 }
 
 // getFilePath 获取文件完整路径

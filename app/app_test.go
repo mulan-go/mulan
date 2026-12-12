@@ -133,3 +133,133 @@ func TestFlagOverridesUnderscoreConfig(t *testing.T) {
 		t.Fatalf("header-only = %v, err = %v", cfg.Session.HeaderOnly, err)
 	}
 }
+
+func TestConfigFromEnvWithoutFileOrFlags(t *testing.T) {
+	var cfg struct {
+		Web struct {
+			Port int    `json:"port"`
+			Host string `json:"host"`
+		} `json:"web"`
+		Interval time.Duration `json:"interval"`
+	}
+	cfg.Web.Host = "localhost"
+	app := newApp(t, &cfg)
+	t.Setenv("EXAMPLE_WEB", "svc")
+	t.Setenv("EXAMPLE_WEB_PORT", "9000")
+	t.Setenv("EXAMPLE_INTERVAL", "45s")
+	if err := app.Execute(t.Context(), func(*cobra.Command, []string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Web.Port != 9000 || cfg.Web.Host != "localhost" || cfg.Interval != 45*time.Second {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+}
+
+func TestConfigPrecedence(t *testing.T) {
+	var cfg struct {
+		Region string `json:"region"`
+		Port   int    `json:"port"`
+		Mode   string `json:"mode"`
+	}
+	app := newApp(t, &cfg)
+	if err := os.WriteFile("config.yaml", []byte("region: file\nport: 1000\nmode: file\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXAMPLE_REGION", "env")
+	t.Setenv("EXAMPLE_PORT", "2000")
+	t.Setenv("EXAMPLE_MODE", "env")
+	viper.Set("region", "remote")
+	app.RootCmd().Flags().String("region", "", "")
+	app.RootCmd().Flags().Int("port", 0, "")
+	app.BindFlags()
+	app.RootCmd().SetArgs([]string{"--region=flag", "--port=3000"})
+	if err := app.Execute(t.Context(), func(*cobra.Command, []string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Region != "remote" || cfg.Port != 3000 || cfg.Mode != "env" {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+}
+
+func TestConfigEnvOptionalSections(t *testing.T) {
+	type nested struct {
+		Debug bool `json:"debug,omitempty"`
+	}
+	var cfg struct {
+		Web    *nested `json:"web,omitempty"`
+		Worker *nested `json:"worker,omitempty"`
+	}
+	app := newApp(t, &cfg)
+	t.Setenv("EXAMPLE_WEB", "svc")
+	t.Setenv("EXAMPLE_WEB_DEBUG", "true")
+	if err := app.Execute(t.Context(), func(*cobra.Command, []string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Web == nil || !cfg.Web.Debug || cfg.Worker != nil {
+		t.Fatalf("unexpected optional config: %+v", cfg)
+	}
+}
+
+func TestStopReportsAllFailures(t *testing.T) {
+	app := newApp(t, &struct{}{})
+	a, b := errors.New("service A"), errors.New("service B")
+	for _, failure := range []error{a, b} {
+		app.AddService(testService{
+			close:    func() error { return failure },
+			shutdown: func(context.Context) error { return failure },
+		})
+	}
+	for _, err := range []error{app.Shutdown(t.Context()), app.Close()} {
+		if !errors.Is(err, a) || !errors.Is(err, b) {
+			t.Errorf("missing failure: %v", err)
+		}
+	}
+}
+
+func TestStopPreservesSingleFailure(t *testing.T) {
+	app := newApp(t, &struct{}{})
+	failure := errors.New("close failed")
+	app.AddService(
+		testService{close: func() error { return nil }},
+		testService{close: func() error { return failure }},
+	)
+	if err := app.Close(); err != failure {
+		t.Fatalf("expected the original service error, got %v", err)
+	}
+}
+
+func TestExecuteCanceledBeforeStart(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	app := newApp(t, &struct{}{})
+	initialized := false
+	app.SetPreInit(func(context.Context) error {
+		initialized = true
+		return nil
+	})
+	executed := false
+	err := app.Execute(ctx, func(*cobra.Command, []string) error {
+		executed = true
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || initialized || executed {
+		t.Fatalf("err=%v, initialized=%v, executed=%v", err, initialized, executed)
+	}
+}
+
+func TestCanceledDuringPreInitSkipsAction(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	app := newApp(t, &struct{}{})
+	app.SetPreInit(func(context.Context) error {
+		cancel()
+		return nil
+	})
+	err := app.Execute(ctx, func(*cobra.Command, []string) error {
+		t.Fatal("ran action after cancellation")
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v", err)
+	}
+}

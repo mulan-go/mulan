@@ -129,9 +129,15 @@ func newMultiHandler(cfg *Config, resolved resolvedConfig) (*MultiHandler, error
 	adaptorEncoder := zapcore.NewJSONEncoder(jsonEncoderConfig())
 	consoleEncoder := newConsoleEncoder(resolved.format)
 
+	// A terminal or pipe is unbuffered and cannot be fsynced. Preserve Sync
+	// for regular files when stdout is redirected to disk.
+	var console zapcore.WriteSyncer = os.Stdout
+	if stat, err := os.Stdout.Stat(); err == nil && !stat.Mode().IsRegular() {
+		console = zapcore.AddSync(struct{ io.Writer }{os.Stdout})
+	}
 	handler := &MultiHandler{
 		cores: []zapcore.Core{
-			zapcore.NewCore(consoleEncoder, zapcore.Lock(os.Stdout), resolved.consoleLevel),
+			zapcore.NewCore(consoleEncoder, zapcore.Lock(console), resolved.consoleLevel),
 		},
 	}
 

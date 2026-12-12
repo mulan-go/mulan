@@ -53,6 +53,36 @@ func TestClientInvalidRegistration(t *testing.T) {
 	}
 }
 
+func TestClientRecoversLostRegistration(t *testing.T) {
+	_, s, router := newTestHandler()
+	defer s.Close()
+	server := httptest.NewServer(router)
+	defer server.Close()
+	client := NewClient(&ClientConfig{
+		ServerURL: server.URL, ClientID: "agent", AutoRegister: true,
+		HeartbeatPeriod: 10 * time.Millisecond, Metadata: map[string]string{"zone": "east"},
+	})
+	connected := make(chan struct{}, 2)
+	client.OnConnected(func(*core.ServerInfo) { connected <- struct{}{} })
+	if err := client.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	<-connected
+	if err := s.Unregister(t.Context(), "agent"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-connected:
+		got, err := s.Get(t.Context(), "agent")
+		if err != nil || got.Metadata["zone"] != "east" {
+			t.Fatal(got, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("client did not re-register")
+	}
+}
+
 func TestClientStopCancelsHeartbeat(t *testing.T) {
 	received := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -78,6 +108,22 @@ func TestClientStopCancelsHeartbeat(t *testing.T) {
 	defer cancel()
 	if err := client.Stop(ctx); err != nil || client.IsRunning() {
 		t.Fatalf("stop failed: %v", err)
+	}
+}
+
+type idleTransport struct {
+	http.RoundTripper
+	closed bool
+}
+
+func (t *idleTransport) CloseIdleConnections() { t.closed = true }
+
+func TestCloseReleasesIdleConnections(t *testing.T) {
+	c := NewClient(nil)
+	transport := &idleTransport{RoundTripper: http.DefaultTransport}
+	c.resty.Client().Transport = transport
+	if err := c.Close(); err != nil || !transport.closed {
+		t.Fatalf("Close = %v, closed = %t", err, transport.closed)
 	}
 }
 

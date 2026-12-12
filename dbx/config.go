@@ -55,6 +55,10 @@ func (c *Config) WithArgs(k, v string) *Config {
 }
 
 func (c *Config) Parse() *Config {
+	return c.parse(false)
+}
+
+func (c *Config) parse(sqliteURI bool) *Config {
 	// Keep the input URL so Parse can be called again after changing overrides.
 	if c.DSN != c.parsedDSN {
 		c.sourceDSN = c.DSN
@@ -71,7 +75,14 @@ func (c *Config) Parse() *Config {
 		}
 		c.scheme = scheme
 		c.DSN = filepath.FromSlash(name)
-		if q := c.query(query); q != "" {
+		q := c.query(query)
+		// The SQLite driver strips query parameters from plain filenames.
+		// Use a file URI in Auto, keeping Parse's public path format intact.
+		if sqliteURI && name != ":memory:" && (q != "" || strings.ContainsAny(name, "?#%")) {
+			path := strings.TrimPrefix(filepath.ToSlash(name), "file:")
+			c.DSN = "file:" + (&url.URL{Path: path}).EscapedPath()
+		}
+		if q != "" {
 			c.DSN += "?" + q
 		}
 		c.parsedDSN = c.DSN

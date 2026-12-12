@@ -3,6 +3,9 @@ package mulan
 import (
 	"context"
 	"errors"
+	"os"
+	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/go-viper/mapstructure/v2"
@@ -152,7 +155,57 @@ func (app *App) UnmarshalConfig(cfg any) error {
 	return viper.Unmarshal(cfg, UnmarshalConfigOpt)
 }
 
+var envKeyReplacer = strings.NewReplacer(".", "_", "-", "_")
+
+// AutomaticEnv looks up known keys but Unmarshal cannot discover fields
+// supplied only through the environment. Walk types, not values, so nil
+// sections and fields tagged omitempty work without allocating defaults.
+func bindConfigEnv(t reflect.Type, prefix, path string, parents []reflect.Type) {
+	if t == nil {
+		return
+	}
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct || slices.Contains(parents, t) {
+		return
+	}
+	parents = append(parents, t)
+	for field := range t.Fields() {
+		name, options, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if !field.IsExported() || name == "-" {
+			continue
+		}
+		if name == "" {
+			name = field.Name
+		}
+		if strings.Contains(","+options+",", ",squash,") {
+			bindConfigEnv(field.Type, prefix, path, parents)
+			continue
+		}
+		key := path + name
+		// Only bind leaves. A scalar env var named after a section cannot
+		// populate the struct and would hide its individual settings.
+		typ := field.Type
+		if typ.Kind() == reflect.Pointer {
+			typ = typ.Elem()
+		}
+		if typ.Kind() == reflect.Struct {
+			bindConfigEnv(typ, prefix, key+".", parents)
+			continue
+		}
+		env := envKeyReplacer.Replace(strings.ToUpper(prefix + key))
+		if os.Getenv(env) != "" {
+			viper.MustBindEnv(key)
+		}
+	}
+}
+
 func (app *App) Execute(ctx context.Context, action ...ActionFunc) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	// 添加内置 flags
 	flags := pflag.NewFlagSet("app", pflag.ContinueOnError)
 	flags.StringP("config", "c", "", "config file")
@@ -161,8 +214,13 @@ func (app *App) Execute(ctx context.Context, action ...ActionFunc) (err error) {
 	app.rootCmd.PersistentFlags().AddFlagSet(flags)
 
 	viper.SetEnvPrefix(app.Name)
-	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_", "-", "_"))
+	viper.SetEnvKeyReplacer(envKeyReplacer)
 	viper.AutomaticEnv()
+	prefix := app.Name
+	if prefix != "" {
+		prefix += "_"
+	}
+	bindConfigEnv(reflect.TypeOf(app.conf), prefix, "", nil)
 
 	// 加载配置
 	app.rootCmd.PreRunE = loadConfig(app)
@@ -180,6 +238,9 @@ func (app *App) Execute(ctx context.Context, action ...ActionFunc) (err error) {
 			if err != nil {
 				return err
 			}
+		}
+		if err := cmd.Context().Err(); err != nil {
+			return err
 		}
 		return currentAction(cmd, args)
 	}

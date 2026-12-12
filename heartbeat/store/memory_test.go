@@ -23,6 +23,9 @@ func TestMemoryStoreSnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 	client.Metadata["zone"] = "west"
+	if err := s.Heartbeat(ctx, client.ID, nil); err != nil {
+		t.Fatal(err)
+	}
 	before, err := s.Get(ctx, client.ID)
 	if err != nil || before.Metadata["zone"] != "east" {
 		t.Fatalf("stored client = %+v, %v", before, err)

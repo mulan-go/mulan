@@ -62,6 +62,10 @@ func main() {
 
 ### HTTP 客户端
 
+启用 `AutoRegister` 后，后台心跳收到 HTTP 404 时，客户端会在本次心跳的超时范围内重新注册。重新注册成功会再次触发 `OnConnected`。手动调用 `Heartbeat` 仍直接返回错误。
+
+HTTP 和 WebSocket 客户端的回调同步执行。请在 `Start` 前配置回调，运行中需要从回调结束客户端时，可取消传给 `Start` 的上下文，或通知外部协程调用 `Stop`。直接在回调内等待 `Stop` 会阻塞当前循环。
+
 ```go
 package main
 
@@ -105,6 +109,8 @@ func main() {
 ```
 
 ### WebSocket 模式
+
+`Broadcast` 在返回前序列化消息，调用后可复用消息内容。`SendTo` 返回消息是否成功入队，客户端离线或队列满时返回 `false`。`Shutdown(ctx)` 在上下文取消时返回错误，已启动的连接清理仍会继续。
 
 `server.Serve()` 会阻塞到服务关闭或监听失败。嵌入已有 Gin 服务时，调用 `server.RegisterRoutes(router)` 即可，默认路径为 `/ws`。退出时调用 `server.Shutdown(ctx)` 或 `server.Close()` 释放连接。
 

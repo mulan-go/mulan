@@ -1,12 +1,54 @@
 package ws
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/mulan-go/mulan/heartbeat/core"
 	"github.com/mulan-go/mulan/heartbeat/store"
 )
+
+func TestBroadcastSnapshotsPayload(t *testing.T) {
+	h := NewHub(nil, nil)
+	defer h.Stop()
+	conn := NewConn("agent", nil, h)
+	if !h.attach(t.Context(), conn, nil) {
+		t.Fatal("attach failed")
+	}
+	payload := map[string]string{"zone": "east"}
+	h.Broadcast(&core.WSMessage{Type: core.MsgTypeBroadcast, Payload: payload})
+	payload["zone"] = "west"
+	h.Run()
+	select {
+	case data := <-conn.sendCh:
+		var got struct{ Payload map[string]string }
+		if err := json.Unmarshal(data, &got); err != nil || got.Payload["zone"] != "east" {
+			t.Fatalf("broadcast = %s, %v", data, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("broadcast did not arrive")
+	}
+}
+
+func TestSendToQueueResult(t *testing.T) {
+	h := NewHub(nil, nil)
+	defer h.Stop()
+	conn := NewConn("agent", nil, h)
+	conn.sendCh = make(chan []byte, 1)
+	if !h.attach(t.Context(), conn, nil) {
+		t.Fatal("attach failed")
+	}
+	msg := &core.WSMessage{Type: core.MsgTypePing}
+	if !h.SendTo("agent", msg) || h.SendTo("agent", msg) {
+		t.Fatal("only the first message fits")
+	}
+	<-conn.sendCh
+	conn.Close()
+	if h.SendTo("agent", msg) {
+		t.Fatal("queued message after close")
+	}
+}
 
 func TestHub_NewHub(t *testing.T) {
 	s := store.NewMemoryStore(core.WithAutoCleanup(false))

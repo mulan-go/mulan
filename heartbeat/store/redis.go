@@ -183,8 +183,7 @@ func (s *RedisStore) Get(ctx context.Context, clientID string) (*core.ClientInfo
 	return &client, nil
 }
 
-// List 获取所有客户端列表
-func (s *RedisStore) List(ctx context.Context) ([]*core.ClientInfo, error) {
+func (s *RedisStore) records(ctx context.Context) ([]any, error) {
 	if s.isClosed() {
 		return nil, core.ErrStoreClosed
 	}
@@ -195,16 +194,18 @@ func (s *RedisStore) List(ctx context.Context) ([]*core.ClientInfo, error) {
 	}
 
 	if len(ids) == 0 {
-		return []*core.ClientInfo{}, nil
+		return nil, nil
 	}
 
-	// 批量获取所有客户端数据
-	keys := make([]string, len(ids))
 	for i, id := range ids {
-		keys[i] = s.key(id)
+		ids[i] = s.key(id)
 	}
+	return s.client.MGet(ctx, ids...).Result()
+}
 
-	values, err := s.client.MGet(ctx, keys...).Result()
+// List 获取所有客户端列表
+func (s *RedisStore) List(ctx context.Context) ([]*core.ClientInfo, error) {
+	values, err := s.records(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -226,22 +227,19 @@ func (s *RedisStore) List(ctx context.Context) ([]*core.ClientInfo, error) {
 
 // ListOnline 获取在线客户端列表
 func (s *RedisStore) ListOnline(ctx context.Context) ([]*core.ClientInfo, error) {
-	if s.isClosed() {
-		return nil, core.ErrStoreClosed
-	}
-
 	clients, err := s.List(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	timeout := s.cfg.DefaultTimeout
-	online := make([]*core.ClientInfo, 0, len(clients))
+	now := time.Now()
+	online := clients[:0]
 	for _, client := range clients {
-		if !client.IsExpired(timeout) {
+		if now.Sub(client.LastHeartbeat) <= s.cfg.DefaultTimeout {
 			online = append(online, client)
 		}
 	}
+	clear(clients[len(online):])
 
 	return online, nil
 }
@@ -262,16 +260,30 @@ func (s *RedisStore) Count(ctx context.Context) (int, error) {
 
 // CountOnline 获取在线客户端数
 func (s *RedisStore) CountOnline(ctx context.Context) (int, error) {
-	if s.isClosed() {
-		return 0, core.ErrStoreClosed
-	}
-
-	clients, err := s.ListOnline(ctx)
+	values, err := s.records(ctx)
 	if err != nil {
 		return 0, err
 	}
 
-	return len(clients), nil
+	// HTTP heartbeats include this count. Avoid rebuilding every client's
+	// metadata and allocating a list of client objects just to check expiry.
+	now := time.Now()
+	count := 0
+	for _, v := range values {
+		if v == nil {
+			continue
+		}
+		var record struct {
+			LastHeartbeat time.Time `json:"last_heartbeat"`
+		}
+		if err := json.Unmarshal([]byte(v.(string)), &record); err != nil {
+			continue
+		}
+		if now.Sub(record.LastHeartbeat) <= s.cfg.DefaultTimeout {
+			count++
+		}
+	}
+	return count, nil
 }
 
 // Cleanup 清理超时客户端

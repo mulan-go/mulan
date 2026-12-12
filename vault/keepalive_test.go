@@ -31,6 +31,96 @@ func TestKeepAliveSkipsReplacedLease(t *testing.T) {
 	}
 }
 
+func TestKeepAliveRetriesShortNonRenewableLeaseBeforeExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logins := 0
+		v := newTestVault(t, defaultMount, func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/v1/auth/approle/login" {
+				t.Errorf("unexpected path %s", r.URL.Path)
+			}
+			logins++
+			switch logins {
+			case 1:
+				return jsonResponse(http.StatusOK, `{"auth":{"client_token":"first","lease_duration":4}}`), nil
+			case 2:
+				return jsonResponse(http.StatusForbidden, `{"errors":["temporarily unavailable"]}`), nil
+			default:
+				return jsonResponse(http.StatusOK, `{"auth":{"client_token":"replacement","lease_duration":3600}}`), nil
+			}
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		v.KeepAlive(ctx)
+		synctest.Wait()
+		time.Sleep(3500 * time.Millisecond)
+		synctest.Wait()
+		if logins != 3 || v.client.Token() != "replacement" {
+			t.Fatalf("login attempts = %d, expected recovery before expiry", logins)
+		}
+	})
+}
+
+func TestKeepAliveBoundsRetriesNearExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logins, renewals int
+		v := newTestVault(t, defaultMount, func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/v1/auth/approle/login":
+				logins++
+				if logins == 1 {
+					return jsonResponse(http.StatusOK, `{"auth":{"client_token":"first","lease_duration":2,"renewable":true}}`), nil
+				}
+			case "/v1/auth/token/renew-self":
+				renewals++
+			default:
+				t.Errorf("unexpected path %s", r.URL.Path)
+			}
+			return jsonResponse(http.StatusForbidden, `{"errors":["temporarily unavailable"]}`), nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		v.KeepAlive(ctx)
+		synctest.Wait()
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if renewals < 2 || renewals > 4 || logins > 6 {
+			t.Fatalf("unexpected retry volume over 3s: %d renewals, %d logins", renewals, logins)
+		}
+	})
+}
+
+func TestKeepAliveLeavesTimeForLoginAfterStalledRenewal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logins, renewals int
+		v := newTestVault(t, defaultMount, func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/v1/auth/approle/login":
+				logins++
+				if logins == 1 {
+					return jsonResponse(http.StatusOK, `{"auth":{"client_token":"first","lease_duration":4,"renewable":true}}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{"auth":{"client_token":"replacement","lease_duration":3600}}`), nil
+			case "/v1/auth/token/renew-self":
+				renewals++
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			default:
+				t.Errorf("unexpected path %s", r.URL.Path)
+				return jsonResponse(http.StatusNotFound, "{}"), nil
+			}
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		v.KeepAlive(ctx)
+		synctest.Wait()
+		time.Sleep(3500 * time.Millisecond)
+		synctest.Wait()
+		if logins != 2 || renewals != 1 || v.client.Token() != "replacement" {
+			t.Fatalf("expected recovery before expiry, got %d logins and %d renewals", logins, renewals)
+		}
+	})
+}
+
 func TestKeepAliveRetriesRenewalWhenReLoginFails(t *testing.T) {
 	for _, ttl := range []int{4, 60} {
 		t.Run(fmt.Sprint(ttl), func(t *testing.T) {

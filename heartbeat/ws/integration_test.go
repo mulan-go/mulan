@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,45 @@ import (
 	"github.com/mulan-go/mulan/heartbeat/core"
 	"github.com/mulan-go/mulan/heartbeat/store"
 )
+
+func TestShutdownCanceledAfterClose(t *testing.T) {
+	s := NewServer(nil, nil, nil)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	// Both the hub completion channel and ctx.Done are already closed.
+	for range 32 {
+		if err := s.Shutdown(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Shutdown = %v, want context.Canceled", err)
+		}
+	}
+}
+
+func TestShutdownHonorsContextWhileDetaching(t *testing.T) {
+	s := NewServer(nil, nil, nil)
+	release := make(chan struct{})
+	defer s.Close()
+	defer close(release)
+	h := s.Hub()
+	h.OnClientLeave(func(string) { <-release })
+	if !h.attach(t.Context(), NewConn("agent", nil, h), nil) {
+		t.Fatal("attach failed")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	result := make(chan error, 1)
+	go func() { result <- s.Shutdown(ctx) }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Shutdown = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown blocked after cancellation")
+	}
+}
 
 func TestServerLoadsConfigAtBuild(t *testing.T) {
 	cfg := &ServerConfig{}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,8 @@ type logEntry struct {
 	data  []byte
 	flush chan error
 }
+
+var errBufferFull = errors.New("log buffer full, dropping log")
 
 // HTTPWriter 异步批量发送日志到 HTTP 端点
 type HTTPWriter struct {
@@ -41,11 +44,17 @@ func (w *HTTPWriter) Write(p []byte) (int, error) {
 	if w.closed {
 		return 0, io.ErrClosedPipe
 	}
+	// The send expression clones p even when select takes its default case.
+	// Avoid that copy under sustained backpressure. Concurrent writers can
+	// still fill the last slot, so the send itself must stay non-blocking.
+	if len(w.buffer) == cap(w.buffer) {
+		return 0, errBufferFull
+	}
 	select {
 	case w.buffer <- logEntry{data: bytes.Clone(p)}:
 		return len(p), nil
 	default:
-		return 0, fmt.Errorf("log buffer full, dropping log")
+		return 0, errBufferFull
 	}
 }
 
@@ -126,21 +135,27 @@ func (w *HTTPWriter) sendBatch(batch [][]byte) error {
 	if len(batch) == 0 {
 		return nil
 	}
-	// 合并所有日志
-	var buf bytes.Buffer
-	buf.WriteByte('[')
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	size := len(batch) + 1 // commas and brackets
+	for _, data := range batch {
+		size += len(data)
+	}
+	buf := make([]byte, 0, size)
+	buf = append(buf, '[')
 	for i, data := range batch {
 		if i > 0 {
-			buf.WriteByte(',')
+			buf = append(buf, ',')
 		}
-		buf.Write(bytes.TrimSpace(data))
+		buf = append(buf, bytes.TrimSpace(data)...)
 	}
-	buf.WriteByte(']')
+	buf = append(buf, ']')
 	for attempt := 0; ; attempt++ {
 		if err := w.ctx.Err(); err != nil {
 			return err
 		}
-		err := w.post(buf.Bytes())
+		err := w.post(buf)
 		if err == nil {
 			return nil
 		}
@@ -203,6 +218,14 @@ func newHTTPWriter(opts *HTTPOptions) (zapcore.WriteSyncer, io.Closer, error) {
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   opts.Timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			// A 301/302/303 can turn a POST into a bodyless GET. Treat the
+			// original response as a failure rather than losing the batch.
+			if req.Method != http.MethodPost || len(via) >= 10 {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	writer := &HTTPWriter{

@@ -1,6 +1,7 @@
 package dbx
 
 import (
+	"maps"
 	"time"
 
 	"go.uber.org/zap"
@@ -23,30 +24,51 @@ func DefaultConfig() *gorm.Config {
 		QueryFields:                              true,
 		DisableForeignKeyConstraintWhenMigrating: true,
 		IgnoreRelationshipsWhenMigrating:         true,
-		// PrepareStmt:                              true,
 	}
 }
 
 func New(dialector gorm.Dialector, cfg *Config,
 	opts ...gorm.Option) (*gorm.DB, error) {
-	// Open
-	db, err := gorm.Open(dialector, append([]gorm.Option{DefaultConfig()}, opts...)...)
+	// GORM runs AfterInitialize on every option. Passing both a default
+	// and a custom Config makes it initialize the same plugins twice.
+	config := DefaultConfig()
+	options := make([]gorm.Option, 1, len(opts)+1)
+	for _, opt := range opts {
+		if custom, ok := opt.(*gorm.Config); ok {
+			if custom != nil {
+				*config = *custom
+				config.ClauseBuilders = maps.Clone(custom.ClauseBuilders)
+				config.Plugins = maps.Clone(custom.Plugins)
+			}
+			continue
+		}
+		options = append(options, opt)
+	}
+	options[0] = config
+	db, err := gorm.Open(dialector, options...)
 	if err != nil {
-		zap.L().Error("Failed to open db",
-			zap.String("name", dialector.Name()),
-			zap.Error(err),
-		)
+		// A plugin can fail after GORM successfully opened the pool.
+		if db != nil && ownsPool(dialector) {
+			if pool, poolErr := db.DB(); poolErr == nil {
+				_ = pool.Close()
+			}
+		}
+		zap.L().Error("Failed to open db", zap.Error(err))
 		return nil, err
 	}
-	// sql.DB Config
-	if cfg != nil && cfg.Conn != nil {
+	var conn *ConnConfig
+	if cfg != nil {
+		conn = cfg.Conn
+	}
+	conn = sqlitePool(dialector, conn)
+	if conn != nil {
 		sqlDB, err := db.DB()
 		if err != nil {
 			zap.L().Warn("Failed to get sql.db", zap.Error(err))
 		} else {
-			sqlDB.SetMaxIdleConns(cfg.Conn.Idle)                                     // 最大空闲连接
-			sqlDB.SetMaxOpenConns(cfg.Conn.Open)                                     // 最大连接数
-			sqlDB.SetConnMaxLifetime(time.Duration(cfg.Conn.Lifetime) * time.Second) // 最大可复用时间
+			sqlDB.SetMaxIdleConns(conn.Idle)
+			sqlDB.SetMaxOpenConns(conn.Open)
+			sqlDB.SetConnMaxLifetime(time.Duration(conn.Lifetime) * time.Second)
 		}
 	}
 	if cfg != nil && cfg.Debug {

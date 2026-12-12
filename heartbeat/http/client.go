@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"net/http"
 	"sync"
 	"time"
 
@@ -254,6 +255,12 @@ func (c *Client) heartbeatLoop(ctx context.Context) {
 		case <-ticker.C:
 			reqCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 			_, err := c.Heartbeat(reqCtx, nil)
+			// Expiry or a server restart can remove our registration. Recover
+			// only in automatic mode, using the same request deadline.
+			var clientErr *ClientError
+			if c.cfg.AutoRegister && errors.As(err, &clientErr) && clientErr.StatusCode == http.StatusNotFound {
+				err = c.Register(reqCtx)
+			}
 			cancel()
 			if err != nil && ctx.Err() == nil {
 				c.log.Warn("Heartbeat failed", zap.Error(err))
@@ -301,6 +308,7 @@ func (c *Client) IsRunning() bool {
 
 // Close 关闭客户端
 func (c *Client) Close() error {
+	defer c.resty.Client().CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return c.Stop(ctx)

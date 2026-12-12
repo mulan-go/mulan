@@ -110,13 +110,17 @@ func newMiddleware(name string, store Store, headerOnly bool, data ...Data) gin.
 
 		w := &sessionWriter{ResponseWriter: c.Writer}
 		w.beforeWrite = func() {
-			if !sess.IsNil {
-				c.Header("X-Token", sess.Token())
+			sess.mu.RLock()
+			valid, current := !sess.IsNil, sess.token
+			maxAge, secure, httpOnly := sess.maxAge, sess.secure, sess.httpOnly
+			sess.mu.RUnlock()
+			if valid {
+				c.Header("X-Token", current)
 				if !headerOnly {
-					c.SetCookie(name, sess.Token(), sess.maxAge, "/", "", sess.secure, sess.httpOnly)
+					c.SetCookie(name, current, maxAge, "/", "", secure, httpOnly)
 				}
 			} else if token != "" && !headerOnly {
-				c.SetCookie(name, "", -1, "/", "", sess.secure, sess.httpOnly)
+				c.SetCookie(name, "", -1, "/", "", secure, httpOnly)
 			}
 		}
 		c.Writer = w

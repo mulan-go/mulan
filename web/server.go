@@ -121,6 +121,20 @@ func (s *Service) build() {
 
 	s.engine = gin.New()
 
+	// Measure after recovery has converted a handler panic into an HTTP status.
+	loopback := (s.conf.Metrics || s.conf.Pprof) && isLoopbackHost(s.conf.Host)
+	metricsEnabled := s.conf.Metrics && loopback
+	pprofEnabled := s.conf.Pprof && loopback
+	if s.conf.Pprof && !pprofEnabled {
+		zap.L().Warn("pprof disabled on non-loopback listener")
+	}
+	if s.conf.Metrics && !metricsEnabled {
+		zap.L().Warn("metrics disabled on non-loopback listener")
+	}
+	if metricsEnabled {
+		s.engine.Use(metricsMiddleware())
+	}
+
 	s.engine.Use(
 		// Recovery
 		ginzap.RecoveryWithZap(ginLog, true),
@@ -140,44 +154,87 @@ func (s *Service) build() {
 		s.readinessHandler = s.healthzHandler
 	}
 
-	if s.conf.Pprof {
-		if isLoopbackHost(s.conf.Host) {
-			pprof.RouteRegister(s.engine, "/pprof")
-		} else {
-			zap.L().Warn("pprof disabled on non-loopback listener")
-		}
-	}
-
-	if s.conf.Metrics {
-		if isLoopbackHost(s.conf.Host) {
-			registerMetrics(s.engine)
-		} else {
-			zap.L().Warn("metrics disabled on non-loopback listener")
-		}
-	}
-
 	// Register Router
 	if s.routerFn != nil {
 		api := s.engine.Group(s.conf.Prefix)
 		s.routerFn(api)
 	}
 
-	s.registerDefaultGET("/version", s.versionHandler)
-	s.registerDefaultGET("/health", s.healthzHandler)
-	s.registerDefaultGET("/healthz", s.healthzHandler)
-	s.registerDefaultGET("/ready", s.readinessHandler)
+	s.registerDefaults(metricsEnabled, pprofEnabled)
 
 	s.server.Addr = s.conf.Addr()
 	s.server.Handler = s.engine
 }
 
-func (s *Service) registerDefaultGET(path string, handler gin.HandlerFunc) {
+func (s *Service) registerDefaults(metricsEnabled, pprofEnabled bool) {
+	defaults := [...]struct {
+		path    string
+		handler gin.HandlerFunc
+	}{
+		{"/version", s.versionHandler},
+		{"/health", s.healthzHandler},
+		{"/healthz", s.healthzHandler},
+		{"/ready", s.readinessHandler},
+	}
+	// Gin materializes the complete route tree on every Routes call.
 	for _, route := range s.engine.Routes() {
-		if route.Method == http.MethodGet && route.Path == path {
+		// Pprof installs GET and POST handlers as a group. Avoid partially
+		// overriding a group already owned by the application.
+		if pprofEnabled && conflictsWithPprof(route) {
+			pprofEnabled = false
+		}
+		if route.Method != http.MethodGet {
+			continue
+		}
+		// A root catch-all owns every default path. Registering any of
+		// them would make Gin panic when the service starts.
+		if strings.HasPrefix(route.Path, "/*") {
 			return
 		}
+		if route.Path == "/metrics" {
+			metricsEnabled = false
+		}
+		for i := range defaults {
+			if route.Path == defaults[i].path {
+				defaults[i].handler = nil
+			}
+		}
 	}
-	s.engine.GET(path, handler)
+	if pprofEnabled {
+		pprof.RouteRegister(s.engine, "/pprof")
+	}
+	if metricsEnabled {
+		registerMetrics(s.engine)
+	}
+	for _, route := range defaults {
+		if route.handler != nil {
+			s.engine.GET(route.path, route.handler)
+		}
+	}
+}
+
+// Derive exact method/path pairs from the installed version of gin-contrib/pprof.
+var pprofRoutes = sync.OnceValue(func() []gin.RouteInfo {
+	engine := gin.New()
+	pprof.RouteRegister(engine, "/pprof")
+	return engine.Routes()
+})
+
+func conflictsWithPprof(route gin.RouteInfo) bool {
+	if route.Method != http.MethodGet && route.Method != http.MethodPost {
+		return false
+	}
+	if strings.HasPrefix(route.Path, "/*") || strings.HasPrefix(route.Path, "/pprof/*") {
+		return true
+	}
+	if strings.HasPrefix(route.Path, "/pprof/") {
+		for _, p := range pprofRoutes() {
+			if p.Method == route.Method && p.Path == route.Path {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isLoopbackHost(host string) bool {

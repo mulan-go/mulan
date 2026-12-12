@@ -91,6 +91,10 @@ var _ Data = (*DefaultData)(nil)
 func (d *DefaultData) snapshot() *DefaultData {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
+	return d.snapshotLocked()
+}
+
+func (d *DefaultData) snapshotLocked() *DefaultData {
 	return &DefaultData{
 		Token_: d.Token_, Account_: d.Account_, ID_: d.ID_, State_: d.State_,
 		Roles_: slices.Clone(d.Roles_), Items_: maps.Clone(d.Items_),

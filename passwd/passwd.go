@@ -2,8 +2,9 @@ package passwd
 
 import (
 	"crypto/rand"
-	"math/big"
+	"io"
 	"math/bits"
+	"strings"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -68,31 +69,47 @@ func Check(password string) (Strength, Combination) {
 
 // Generate samples from the allowed classes. Invalid lengths and empty sets return "".
 func Generate(length int, c Combination) string {
-	var alphabet string
-	if c&Lowercase != 0 {
-		alphabet += "abcdefghijklmnopqrstuvwxyz"
-	}
-	if c&Uppercase != 0 {
-		alphabet += "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	}
-	if c&Number != 0 {
-		alphabet += "0123456789"
-	}
-	if c&Special != 0 {
-		alphabet += specialWord
-	}
-	if length <= 0 || alphabet == "" {
+	return generate(rand.Reader, length, c)
+}
+
+func generate(random io.Reader, length int, c Combination) string {
+	if length <= 0 || c&All == 0 {
 		return ""
 	}
+	const lower = "abcdefghijklmnopqrstuvwxyz"
+	const upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	const digits = "0123456789"
+	alphabet := make([]byte, 0, len(lower)+len(upper)+len(digits)+len(specialWord))
+	if c&Lowercase != 0 {
+		alphabet = append(alphabet, lower...)
+	}
+	if c&Uppercase != 0 {
+		alphabet = append(alphabet, upper...)
+	}
+	if c&Number != 0 {
+		alphabet = append(alphabet, digits...)
+	}
+	if c&Special != 0 {
+		alphabet = append(alphabet, specialWord...)
+	}
 
-	password := make([]byte, length)
-	limit := big.NewInt(int64(len(alphabet)))
-	for i := range password {
-		index, err := rand.Int(rand.Reader, limit)
-		if err != nil {
+	// Reject the incomplete final range so each character has equal probability.
+	limit := 256 - 256%len(alphabet)
+	var buf [64]byte
+	var password strings.Builder
+	password.Grow(length)
+	for {
+		if _, err := io.ReadFull(random, buf[:]); err != nil {
 			return ""
 		}
-		password[i] = alphabet[index.Int64()]
+		for _, v := range buf {
+			if int(v) >= limit {
+				continue
+			}
+			password.WriteByte(alphabet[int(v)%len(alphabet)])
+			if password.Len() == length {
+				return password.String()
+			}
+		}
 	}
-	return string(password)
 }
