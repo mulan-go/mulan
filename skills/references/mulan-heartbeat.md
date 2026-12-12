@@ -186,6 +186,7 @@ func main() {
     client := hbhttp.NewClient(&hbhttp.ClientConfig{
         ServerURL:       "http://localhost:8080",
         ClientName:      "my-client",
+        AutoRegister:    true,
         HeartbeatPeriod: 10 * time.Second,
     })
 

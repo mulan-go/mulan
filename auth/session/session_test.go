@@ -1,99 +1,89 @@
 package session_test
 
 import (
-	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/mulan-go/mulan/auth/session"
-	"github.com/mulan-go/mulan/rdb"
 )
 
-func handlerInfo(c *gin.Context) {
-	sess := session.Default(c)
-	v := sess.Data()
-	buf, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		c.String(500, "Marshal"+err.Error())
-		return
-	}
-	err = json.Unmarshal(buf, v)
-	if err != nil {
-		c.String(500, "Unmarshal"+err.Error())
-		return
-	}
-	c.JSON(200, v)
-}
-
-func handlerLogin(c *gin.Context) {
-	v := session.Default(c)
-	v.SetID(1)
-	v.SetAccount("test")
-	v.SetRoles([]string{"admin"})
-	v.SetValues("aaaa", "aaaaa")
-	v.SetValues("vvvv", "asdveasd")
-	v.Save()
-	c.String(200, v.Token())
-}
-
-func setupRouter(cfg *session.Config) *gin.Engine {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	mw, err := session.Init(cfg)
-	if err != nil {
-		panic(err)
-	}
-	r.Use(mw)
-	r.GET("/login", handlerLogin)
-	r.GET("/info", session.AuthMW(), handlerInfo)
-	return r
-}
-
 func TestTokenMem(t *testing.T) {
-	r := setupRouter(&session.Config{})
-
-	// 构建返回值
-	w1 := httptest.NewRecorder()
-	req1, _ := http.NewRequest("GET", "/login", nil)
-	r.ServeHTTP(w1, req1)
-	rsp1 := w1.Result()
-	body, _ := io.ReadAll(rsp1.Body)
-	tokenStr := string(body)
-	t.Log(tokenStr)
-
-	req2, _ := http.NewRequest("GET", "/info", nil)
-	req2.Header.Set("Authorization", "Bearer "+tokenStr)
-	w2 := httptest.NewRecorder()
-	r.ServeHTTP(w2, req2)
-	rsp2 := w2.Result()
-	body, _ = io.ReadAll(rsp2.Body)
-	t.Log(string(body))
+	checkSessionRoundTrip(t, session.NewMemStore())
 }
 
 func TestTokenRedis(t *testing.T) {
-	t.Skip()
-	r := setupRouter(&session.Config{Driver: "rdb", RDB: rdb.Config{
-		Host: "localhost",
-		Port: 6379,
-	}})
+	client, ok := getRedisClient()
+	if !ok {
+		t.Skip("Redis unavailable")
+	}
+	defer client.Close()
+	store, err := session.NewRedisStore(client, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSessionRoundTrip(t, store)
 
-	// 构建返回值
-	w1 := httptest.NewRecorder()
-	req1, _ := http.NewRequest("GET", "/login", nil)
-	r.ServeHTTP(w1, req1)
-	rsp1 := w1.Result()
-	body, _ := io.ReadAll(rsp1.Body)
-	tokenStr := string(body)
-	t.Log(tokenStr)
+	ctx := t.Context()
+	d := &session.DefaultData{}
+	if err := store.Save(ctx, d, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Clear(ctx, d.Token())
+	key := session.DefaultKeyPrefix + d.Token()
+	if ttl, err := client.PTTL(ctx, key).Result(); err != nil || ttl <= 0 || ttl > time.Minute {
+		t.Fatal(ttl, err)
+	}
+	if err := store.Save(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	if ttl, err := client.PTTL(ctx, key).Result(); err != nil || ttl != -1 {
+		t.Fatal(ttl, err)
+	}
+}
 
-	req2, _ := http.NewRequest("GET", "/info", nil)
-	req2.Header.Set("Authorization", "Bearer "+tokenStr)
-	w2 := httptest.NewRecorder()
-	r.ServeHTTP(w2, req2)
-	rsp2 := w2.Result()
-	body, _ = io.ReadAll(rsp2.Body)
-	t.Log(string(body))
+func checkSessionRoundTrip(t *testing.T, store session.Store) {
+	t.Helper()
+	r := gin.New()
+	r.Use(session.Mw("token", store))
+	r.GET("/login", func(c *gin.Context) {
+		s := session.Default(c)
+		s.SetID(1)
+		s.SetRoles([]string{"admin"})
+		s.SetValues("zone", "east")
+		if err := s.Save(); err != nil {
+			t.Fatal(err)
+		}
+		c.Status(http.StatusNoContent)
+	})
+	r.GET("/info", session.AuthMW(), func(c *gin.Context) {
+		s := session.Default(c)
+		if s.ID() != 1 || !s.HasRole("admin") || s.Get("zone") != "east" {
+			t.Error("session data lost")
+		}
+		c.Status(http.StatusNoContent)
+	})
+	request := func(path, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+	unknown := strings.Repeat("a", 40)
+	login := request("/login", unknown)
+	token := login.Result().Header.Get("X-Token")
+	if token == "" || token == unknown {
+		t.Fatal("login did not issue a fresh token")
+	}
+	defer store.Clear(t.Context(), token)
+	if got := request("/info", token).Code; got != http.StatusNoContent {
+		t.Fatal(got)
+	}
+	if got := request("/info", unknown).Code; got != http.StatusUnauthorized {
+		t.Fatal(got)
+	}
 }

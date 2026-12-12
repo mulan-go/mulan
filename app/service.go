@@ -2,6 +2,7 @@ package mulan
 
 import (
 	"context"
+	"errors"
 	"reflect"
 
 	"go.uber.org/zap"
@@ -9,14 +10,24 @@ import (
 )
 
 func (app *App) Serve() error {
-	wg := errgroup.Group{}
+	results := app.startServices()
+	for range app.srvs {
+		if err := <-results; err != nil {
+			return errors.Join(err, app.Close())
+		}
+	}
+	return nil
+}
+
+func (app *App) startServices() <-chan error {
+	results := make(chan error, len(app.srvs))
 	for _, srv := range app.srvs {
 		if app.debug > 0 {
 			app.log.Debug("Serving service", zap.String("name", reflect.TypeOf(srv).String()))
 		}
-		wg.Go(srv.Serve)
+		go func() { results <- srv.Serve() }()
 	}
-	return wg.Wait()
+	return results
 }
 
 func (app *App) Close() error {

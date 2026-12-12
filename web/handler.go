@@ -15,6 +15,9 @@ func ErrCodeHandler(c *gin.Context) {
 }
 
 func VersionHandler(info *Info) gin.HandlerFunc {
+	if info == nil {
+		info = &Info{}
+	}
 	return func(c *gin.Context) {
 		c.JSON(200, gin.H{
 			"name":     info.Name,

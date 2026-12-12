@@ -49,7 +49,6 @@ func (s *RedisStore) Get(ctx context.Context, token string) (Data, error) {
 	data := &DefaultData{}
 	if err := result.Scan(data); err != nil {
 		zap.L().Error("Failed to scan redis data",
-			zap.String("key", key),
 			zap.Error(err))
 		return nil, err
 	}
@@ -66,17 +65,17 @@ func (s *RedisStore) Save(ctx context.Context, v Data, lifetime ...time.Duration
 	key := s.getKey(token)
 	expiration := s.calculateExpireTime(lifetime...)
 
-	// 使用Pipeline提高性能
-	pipe := s.client.Pipeline()
-	pipe.HSet(ctx, key, v)
+	pipe := s.client.TxPipeline()
+	pipe.HSet(ctx, key, copyData(v))
 	if expiration > 0 {
-		pipe.Expire(ctx, key, expiration)
+		pipe.PExpire(ctx, key, expiration)
+	} else {
+		pipe.Persist(ctx, key)
 	}
 
 	_, err := pipe.Exec(ctx)
 	if err != nil {
 		zap.L().Error("Failed to save session",
-			zap.String("key", key),
 			zap.Error(err))
 		return err
 	}

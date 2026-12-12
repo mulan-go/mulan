@@ -1,7 +1,9 @@
 package web
 
 import (
+	"net"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/pflag"
 )
@@ -34,12 +36,12 @@ func (c *Config) FlagSet(defaultPort int) *pflag.FlagSet {
 }
 
 func (c *Config) Addr() string {
-	return c.Host + ":" + strconv.Itoa(c.Port)
+	return net.JoinHostPort(strings.Trim(c.Host, "[]"), strconv.Itoa(c.Port))
 }
 
 func (c *Config) GetEndpoint() string {
 	if c.Endpoint == "" {
-		c.Endpoint = c.Addr()
+		return c.Addr()
 	}
 	return c.Endpoint
 }

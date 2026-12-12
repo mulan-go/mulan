@@ -5,49 +5,38 @@ import (
 	"encoding/hex"
 	"image/color"
 	"math"
-	"math/rand"
+	"math/big"
 	"strconv"
 
 	"golang.org/x/image/math/fixed"
 )
 
-const (
-	letterBytes   = "1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	letterIdxMask = 1<<6 - 1 // All 1-bits, as many as 6
-	letterIdxMax  = 63 / 6   // # of letter indices fitting in 63 bits
-)
+const letterBytes = "1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 func RandomCode() string {
-	return strconv.Itoa(rand.Intn(900000) + 100000)
+	n, err := crand.Int(crand.Reader, big.NewInt(900000))
+	if err != nil {
+		return ""
+	}
+	return strconv.Itoa(int(n.Int64()) + 100000)
 }
 
 func RandomBytes(n int) []byte {
-	b := make([]byte, n)
-	for i, cache, remain := n-1, rand.Int63(), letterIdxMax; i >= 0; {
-		if remain == 0 {
-			cache, remain = rand.Int63(), letterIdxMax
-		}
-		if idx := int(cache & letterIdxMask); idx < len(letterBytes) {
-			b[i] = letterBytes[idx]
-			i--
-		}
-		cache >>= 6
-		remain--
-	}
-	return b
+	return RandomSpecialBytes(n, letterBytes)
 }
+
 func RandomSpecialBytes(n int, special string) []byte {
+	if n <= 0 || len(special) == 0 {
+		return nil
+	}
 	b := make([]byte, n)
-	for i, cache, remain := n-1, rand.Int63(), letterIdxMax; i >= 0; {
-		if remain == 0 {
-			cache, remain = rand.Int63(), letterIdxMax
+	limit := big.NewInt(int64(len(special)))
+	for i := range b {
+		index, err := crand.Int(crand.Reader, limit)
+		if err != nil {
+			return nil
 		}
-		if idx := int(cache & letterIdxMask); idx < len(special) {
-			b[i] = special[idx]
-			i--
-		}
-		cache >>= 6
-		remain--
+		b[i] = special[index.Int64()]
 	}
 	return b
 }

@@ -10,6 +10,27 @@ import (
 	"time"
 )
 
+func TestKeepAliveSkipsReplacedLease(t *testing.T) {
+	logins := 0
+	v := newTestVault(t, defaultMount, func(r *http.Request) (*http.Response, error) {
+		logins++
+		return jsonResponse(http.StatusOK, `{"auth":{"client_token":"test","lease_duration":60}}`), nil
+	})
+	for range 2 {
+		previous := v.lease
+		if err := v.Login(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		latest := v.lease
+		if err := v.reLogin(t.Context(), previous); err != nil || v.lease != latest {
+			t.Fatal("new lease was replaced", err)
+		}
+	}
+	if logins != 2 {
+		t.Fatal("redundant logins", logins)
+	}
+}
+
 func TestKeepAliveRetriesRenewalWhenReLoginFails(t *testing.T) {
 	for _, ttl := range []int{4, 60} {
 		t.Run(fmt.Sprint(ttl), func(t *testing.T) {

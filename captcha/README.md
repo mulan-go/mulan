@@ -2,7 +2,7 @@
 
 ## Mode 模式
 
-- [ ] String   字符串
+- [x] String   字符串，支持数字、大小写字母及其组合
 - [X] Equation 算式 +,-,*
 
 ## Disturb 干扰项
@@ -20,4 +20,5 @@
 > [Maple Mono](https://github.com/subframe7536/maple-font)
 
 ```shell
-fonttools subset ./MapleMonoNormalNL-Regular.ttf --text='+-*1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'```
+fonttools subset ./MapleMonoNormalNL-Regular.ttf --text='+-*1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+```

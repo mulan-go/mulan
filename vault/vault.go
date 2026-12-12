@@ -130,21 +130,23 @@ func (v *Vault) InjectContext(
 }
 
 func (v *Vault) Login(ctx context.Context) error {
-	client, err := v.Client()
-	if err != nil {
+	if _, err := v.Client(); err != nil {
 		return err
-	}
-
-	auth, err := approle.NewAppRoleAuth(v.roleID, v.secretID)
-	if err != nil {
-		return fmt.Errorf("create AppRole auth: %w", err)
 	}
 	if err := v.lockToken(ctx); err != nil {
 		return err
 	}
 	defer v.unlockToken()
+	return v.loginLocked(ctx)
+}
+
+func (v *Vault) loginLocked(ctx context.Context) error {
+	auth, err := approle.NewAppRoleAuth(v.roleID, v.secretID)
+	if err != nil {
+		return fmt.Errorf("create AppRole auth: %w", err)
+	}
 	startedAt := time.Now()
-	authInfo, err := client.Auth().Login(ctx, auth)
+	authInfo, err := v.client.Auth().Login(ctx, auth)
 	if err != nil {
 		return fmt.Errorf("AppRole login: %w", err)
 	}
@@ -155,7 +157,7 @@ func (v *Vault) Login(ctx context.Context) error {
 	if token == "" {
 		return errors.New("AppRole login returned an empty token")
 	}
-	client.SetToken(token)
+	v.client.SetToken(token)
 	v.recordTokenLease(authInfo.Auth, startedAt)
 	return nil
 }
@@ -170,8 +172,16 @@ func (v *Vault) KeepAlive(ctx context.Context) {
 	go v.keepTokenAlive(ctx)
 }
 
-func (v *Vault) reLogin(ctx context.Context) error {
-	if err := v.Login(ctx); err != nil {
+func (v *Vault) reLogin(ctx context.Context, lease *tokenLease) error {
+	if err := v.lockToken(ctx); err != nil {
+		return err
+	}
+	defer v.unlockToken()
+	// An explicit Login or a second keepalive loop may already have replaced it.
+	if v.lease != lease {
+		return nil
+	}
+	if err := v.loginLocked(ctx); err != nil {
 		return err
 	}
 	zap.L().Info("vault token re-acquired via AppRole login")
@@ -236,7 +246,7 @@ func (v *Vault) keepTokenAlive(ctx context.Context) {
 				zap.L().Warn("vault token renew failed, attempting re-login", zap.Error(err))
 			}
 		}
-		if err := v.reLogin(ctx); err == nil {
+		if err := v.reLogin(ctx, lease); err == nil {
 			retry = false
 			continue
 		} else if ctx.Err() != nil {

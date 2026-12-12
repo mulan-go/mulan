@@ -22,7 +22,6 @@ func (a *Client) SessionCallback(mapper ...SessionMapper) gin.HandlerFunc {
 	}
 	return a.CallbackHandler(func(c *gin.Context, identity *Identity) {
 		sess := session.Default(c)
-		sess.Data().Clear()
 		if err := sess.Clear(); err != nil {
 			Abort(c, fmt.Errorf("oauth2: rotate session: %w", err))
 			return

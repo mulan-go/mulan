@@ -81,6 +81,7 @@ func main() {
     client := http.NewClient(&http.ClientConfig{
         ServerURL:       "http://localhost:8080",
         ClientName:      "my-client",
+        AutoRegister:    true,
         HeartbeatPeriod: 10 * time.Second,
     })
 
@@ -104,6 +105,10 @@ func main() {
 ```
 
 ### WebSocket 模式
+
+`server.Serve()` 会阻塞到服务关闭或监听失败。嵌入已有 Gin 服务时，调用 `server.RegisterRoutes(router)` 即可，默认路径为 `/ws`。退出时调用 `server.Shutdown(ctx)` 或 `server.Close()` 释放连接。
+
+客户端首次连接失败时，`Start(ctx)` 会返回错误。连接中断后，`MaxReconnects` 控制重试次数，零表示不重连，负值表示持续重试。取消上下文或调用 `Stop()` 会结束重试。
 
 #### 服务端
 
@@ -131,8 +136,6 @@ func main() {
     if err := server.Serve(); err != nil {
         panic(err)
     }
-
-    // ... 等待退出
 }
 ```
 
@@ -144,6 +147,8 @@ package main
 import (
     "context"
     "fmt"
+    "os"
+    "os/signal"
     "time"
 
     "github.com/mulan-go/mulan/heartbeat/core"
@@ -155,6 +160,7 @@ func main() {
         ServerURL:       "ws://localhost:8081",
         ClientName:      "my-ws-client",
         HeartbeatPeriod: 10 * time.Second,
+        MaxReconnects:   3,
     })
 
     client.OnConnected(func(server *core.ServerInfo) {
@@ -169,7 +175,10 @@ func main() {
         panic(err)
     }
 
-    // ... 等待退出
+    defer client.Stop()
+    ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+    defer cancel()
+    <-ctx.Done()
 }
 ```
 

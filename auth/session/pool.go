@@ -24,12 +24,15 @@ func getSession(ctx context.Context, store Store, data Data, maxAge ...int) *Ses
 	s.data = data
 	s.token = data.Token()
 	s.loaded = false
-	s.IsNil = false
+	s.IsNil = true
+	s.secure = false
+	s.httpOnly = true
 	if len(maxAge) > 0 {
 		s.maxAge = maxAge[0]
 	} else {
 		s.maxAge = DefaultMaxAge
 	}
+	_ = s.Data()
 	return s
 }
 

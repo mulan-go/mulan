@@ -12,9 +12,9 @@ const (
 	// DefaultFilePrefix 默认文件前缀
 	DefaultFilePrefix = "ginx_auth_token_"
 	// DefaultFileMode 默认文件权限
-	DefaultFileMode = 0644
+	DefaultFileMode = 0600
 	// DefaultDirMode 默认目录权限
-	DefaultDirMode = 0755
+	DefaultDirMode = 0700
 )
 
 var _ Store = (*FsStore)(nil)
@@ -63,9 +63,12 @@ func (s *FsStore) Get(ctx context.Context, token string) (Data, error) {
 		return nil, err
 	}
 
-	var data FsData
+	data := FsData{Data: &DefaultData{}}
 	if err := json.Unmarshal(buf, &data); err != nil {
 		return nil, err
+	}
+	if data.Data == nil || data.Data.Token() != token {
+		return nil, ErrTokenNotFound
 	}
 
 	// 检查是否过期
@@ -86,7 +89,7 @@ func (s *FsStore) Save(ctx context.Context, v Data, lifetime ...time.Duration) e
 	// 转换为 *DefaultData 类型以便 JSON 序列化
 	var defaultData *DefaultData
 	if d, ok := v.(*DefaultData); ok {
-		defaultData = d
+		defaultData = d.snapshot()
 	} else {
 		// 如果不是 *DefaultData 类型，创建一个新的并复制数据
 		defaultData = &DefaultData{}
@@ -109,7 +112,20 @@ func (s *FsStore) Save(ctx context.Context, v Data, lifetime ...time.Duration) e
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.getFilePath(token), buf, DefaultFileMode)
+	// 同目录原子替换，避免并发读取到半个 JSON 文件。
+	tmp, err := os.CreateTemp(s.dir, ".session-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(buf); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), s.getFilePath(token))
 }
 
 // getFilePath 获取文件完整路径

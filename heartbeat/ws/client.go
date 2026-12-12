@@ -3,6 +3,7 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/url"
 	"sync"
 	"time"
@@ -45,14 +46,10 @@ type Client struct {
 	conn       *websocket.Conn
 	log        *zap.Logger
 
-	running     bool
-	runningMu   sync.RWMutex
-	connected   bool
-	connectedMu sync.RWMutex
-	reconnects  int
-	stopCh      chan struct{}
-	sendCh      chan *core.WSMessage
-	wg          sync.WaitGroup
+	mu     sync.RWMutex
+	cancel context.CancelFunc
+	done   chan struct{}
+	sendCh chan []byte
 
 	// 回调函数
 	onConnected    func(*core.ServerInfo)
@@ -66,6 +63,19 @@ func NewClient(cfg *ClientConfig) *Client {
 	if cfg == nil {
 		cfg = DefaultClientConfig()
 	}
+	config := *cfg
+	cfg = &config
+	cfg.Metadata = maps.Clone(cfg.Metadata)
+	defaults := DefaultClientConfig()
+	if cfg.Path == "" {
+		cfg.Path = defaults.Path
+	}
+	if cfg.HeartbeatPeriod <= 0 {
+		cfg.HeartbeatPeriod = defaults.HeartbeatPeriod
+	}
+	if cfg.ReconnectDelay <= 0 {
+		cfg.ReconnectDelay = defaults.ReconnectDelay
+	}
 	if cfg.ClientID == "" {
 		cfg.ClientID = uuid.New().String()
 	}
@@ -74,7 +84,6 @@ func NewClient(cfg *ClientConfig) *Client {
 		cfg:      cfg,
 		clientID: cfg.ClientID,
 		log:      zap.L().Named("ws-client"),
-		sendCh:   make(chan *core.WSMessage, 256),
 	}
 }
 
@@ -115,18 +124,35 @@ func (c *Client) ClientID() string {
 
 // ServerInfo 获取服务端信息
 func (c *Client) ServerInfo() *core.ServerInfo {
-	return c.serverInfo
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.serverInfo == nil {
+		return nil
+	}
+	info := *c.serverInfo
+	info.Metadata = maps.Clone(info.Metadata)
+	return &info
 }
 
 // IsConnected 检查是否已连接
 func (c *Client) IsConnected() bool {
-	c.connectedMu.RLock()
-	defer c.connectedMu.RUnlock()
-	return c.connected
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.conn != nil
 }
 
 // Connect 连接到服务器
 func (c *Client) Connect(ctx context.Context) error {
+	c.mu.RLock()
+	active := c.conn != nil || c.done != nil
+	c.mu.RUnlock()
+	if active {
+		return nil
+	}
+	return c.connect(ctx)
+}
+
+func (c *Client) connect(ctx context.Context) error {
 	u, err := url.Parse(c.cfg.ServerURL)
 	if err != nil {
 		return err
@@ -147,133 +173,114 @@ func (c *Client) Connect(ctx context.Context) error {
 		return err
 	}
 
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn != nil || ctx.Err() != nil {
+		conn.Close()
+		return ctx.Err()
+	}
 	c.conn = conn
-	c.setConnected(true)
-
-	c.log.Info("Connected to WebSocket server",
-		zap.String("client_id", c.clientID),
-		zap.String("server", c.cfg.ServerURL),
-	)
-
 	return nil
-}
-
-// setConnected 设置连接状态
-func (c *Client) setConnected(connected bool) {
-	c.connectedMu.Lock()
-	c.connected = connected
-	c.connectedMu.Unlock()
 }
 
 // Start 启动客户端
 func (c *Client) Start(ctx context.Context) error {
-	c.runningMu.Lock()
-	if c.running {
-		c.runningMu.Unlock()
+	c.mu.Lock()
+	if c.done != nil {
+		c.mu.Unlock()
 		return nil
 	}
-	c.running = true
-	c.stopCh = make(chan struct{})
-	c.runningMu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	c.done, c.cancel = done, cancel
+	c.sendCh = make(chan []byte, 256)
+	connected := c.conn != nil
+	c.mu.Unlock()
 
-	// 首次连接
-	if err := c.Connect(ctx); err != nil {
-		c.runningMu.Lock()
-		c.running = false
-		c.runningMu.Unlock()
-		return err
+	if !connected {
+		if err := c.connect(ctx); err != nil {
+			c.finish()
+			return err
+		}
 	}
-
-	// 启动读写协程
-	c.wg.Add(3)
-	go c.readLoop()
-	go c.writeLoop()
-	go c.heartbeatLoop()
-
+	go c.run(ctx)
 	return nil
 }
 
-// readLoop 读取循环
-func (c *Client) readLoop() {
-	defer c.wg.Done()
+func (c *Client) finish() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cancel()
+	c.cancel = nil
+	close(c.done)
+	c.done = nil
+	c.sendCh = nil
+}
 
+func (c *Client) run(ctx context.Context) {
+	defer c.finish()
 	for {
-		select {
-		case <-c.stopCh:
+		c.mu.RLock()
+		conn := c.conn
+		c.mu.RUnlock()
+
+		// A connection always has exactly one reader and one writer.
+		connCtx, cancel := context.WithCancel(ctx)
+		written := make(chan struct{})
+		go func() {
+			defer close(written)
+			defer conn.Close()
+			c.writeLoop(connCtx, conn)
+		}()
+		err := c.readLoop(conn)
+		cancel()
+		conn.Close()
+		<-written
+		c.mu.Lock()
+		c.conn = nil
+		c.mu.Unlock()
+		if ctx.Err() != nil {
 			return
-		default:
 		}
-
-		if !c.IsConnected() {
-			time.Sleep(100 * time.Millisecond)
-			continue
+		if c.onDisconnected != nil {
+			c.onDisconnected(err)
 		}
+		if !c.reconnect(ctx) {
+			return
+		}
+	}
+}
 
-		_, data, err := c.conn.ReadMessage()
+func (c *Client) readLoop(conn *websocket.Conn) error {
+	for {
+		_, data, err := conn.ReadMessage()
 		if err != nil {
-			c.log.Warn("WebSocket read error", zap.Error(err))
-			c.setConnected(false)
-
-			if c.onDisconnected != nil {
-				c.onDisconnected(err)
-			}
-
-			// 尝试重连
-			if c.shouldReconnect() {
-				c.reconnect()
-			}
-			continue
+			return err
 		}
-
 		var msg core.WSMessage
 		if err := json.Unmarshal(data, &msg); err != nil {
 			c.log.Warn("Failed to parse message", zap.Error(err))
 			continue
 		}
-
 		c.handleMessage(&msg)
 	}
 }
 
-// writeLoop 写入循环
-func (c *Client) writeLoop() {
-	defer c.wg.Done()
-
-	for {
-		select {
-		case msg := <-c.sendCh:
-			if !c.IsConnected() {
-				continue
-			}
-			data, err := json.Marshal(msg)
-			if err != nil {
-				continue
-			}
-			c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := c.conn.WriteMessage(websocket.TextMessage, data); err != nil {
-				c.log.Warn("WebSocket write error", zap.Error(err))
-			}
-		case <-c.stopCh:
-			return
-		}
-	}
-}
-
-// heartbeatLoop 心跳循环
-func (c *Client) heartbeatLoop() {
-	defer c.wg.Done()
-
+func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn) {
 	ticker := time.NewTicker(c.cfg.HeartbeatPeriod)
 	defer ticker.Stop()
-
 	for {
 		select {
-		case <-ticker.C:
-			if c.IsConnected() {
-				c.SendHeartbeat(nil)
-			}
-		case <-c.stopCh:
+		case <-ctx.Done():
 			return
+		case <-ticker.C:
+			c.SendHeartbeat(c.cfg.Metadata)
+		case data := <-c.sendCh:
+			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
+				c.log.Warn("WebSocket write error", zap.Error(err))
+				return
+			}
 		}
 	}
 }
@@ -282,18 +289,16 @@ func (c *Client) heartbeatLoop() {
 func (c *Client) handleMessage(msg *core.WSMessage) {
 	switch msg.Type {
 	case core.MsgTypeRegister:
-		// 处理注册响应
-		if payload, ok := msg.Payload.(map[string]interface{}); ok {
-			if serverData, ok := payload["server"].(map[string]interface{}); ok {
-				c.serverInfo = &core.ServerInfo{
-					ID:       getString(serverData, "id"),
-					Name:     getString(serverData, "name"),
-					Hostname: getString(serverData, "hostname"),
-				}
-				if c.onConnected != nil {
-					c.onConnected(c.serverInfo)
-				}
-			}
+		data, err := json.Marshal(msg.Payload)
+		var rsp core.RegisterRsp
+		if err != nil || json.Unmarshal(data, &rsp) != nil || rsp.Server == nil {
+			return
+		}
+		c.mu.Lock()
+		c.serverInfo = rsp.Server
+		c.mu.Unlock()
+		if c.onConnected != nil {
+			c.onConnected(c.ServerInfo())
 		}
 	case core.MsgTypePong:
 		// 心跳响应
@@ -310,47 +315,38 @@ func (c *Client) handleMessage(msg *core.WSMessage) {
 	}
 }
 
-// shouldReconnect 是否应该重连
-func (c *Client) shouldReconnect() bool {
-	c.runningMu.RLock()
-	running := c.running
-	c.runningMu.RUnlock()
-
-	if !running {
-		return false
+func (c *Client) reconnect(ctx context.Context) bool {
+	for attempt := 0; c.cfg.MaxReconnects < 0 || attempt < c.cfg.MaxReconnects; attempt++ {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(c.cfg.ReconnectDelay):
+		}
+		dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := c.connect(dialCtx)
+		cancel()
+		if err == nil {
+			return true
+		}
+		c.log.Warn("Reconnect failed", zap.Int("attempt", attempt+1), zap.Error(err))
 	}
-
-	if c.cfg.MaxReconnects < 0 {
-		return true // 无限重连
-	}
-
-	return c.reconnects < c.cfg.MaxReconnects
-}
-
-// reconnect 重连
-func (c *Client) reconnect() {
-	c.reconnects++
-	c.log.Info("Attempting to reconnect",
-		zap.Int("attempt", c.reconnects),
-		zap.Duration("delay", c.cfg.ReconnectDelay),
-	)
-
-	time.Sleep(c.cfg.ReconnectDelay)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	if err := c.Connect(ctx); err != nil {
-		c.log.Warn("Reconnect failed", zap.Error(err))
-	} else {
-		c.reconnects = 0 // 重置计数
-	}
+	return false
 }
 
 // Send 发送消息
 func (c *Client) Send(msg *core.WSMessage) {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		c.log.Warn("Failed to encode message", zap.Error(err))
+		return
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.conn == nil || c.sendCh == nil {
+		return
+	}
 	select {
-	case c.sendCh <- msg:
+	case c.sendCh <- data:
 	default:
 		c.log.Warn("Send buffer full, dropping message")
 	}
@@ -369,45 +365,28 @@ func (c *Client) SendHeartbeat(metadata map[string]string) {
 
 // Stop 停止客户端
 func (c *Client) Stop() error {
-	c.runningMu.Lock()
-	if !c.running {
-		c.runningMu.Unlock()
-		return nil
+	c.mu.Lock()
+	done, conn := c.done, c.conn
+	if c.cancel != nil {
+		c.cancel()
+	} else {
+		c.conn = nil
 	}
-	c.running = false
-	close(c.stopCh)
-	c.runningMu.Unlock()
-
-	// 发送断开消息
-	if c.IsConnected() {
-		c.conn.WriteMessage(websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-		c.conn.Close()
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+		_ = conn.Close()
 	}
-
-	c.wg.Wait()
-	c.log.Info("WebSocket client stopped", zap.String("client_id", c.clientID))
+	if done != nil {
+		<-done
+	}
 	return nil
 }
 
-// Close 关闭客户端
-func (c *Client) Close() error {
-	return c.Stop()
-}
+func (c *Client) Close() error { return c.Stop() }
 
-// IsRunning 检查是否运行中
 func (c *Client) IsRunning() bool {
-	c.runningMu.RLock()
-	defer c.runningMu.RUnlock()
-	return c.running
-}
-
-// getString 从 map 中获取字符串
-func getString(m map[string]interface{}, key string) string {
-	if v, ok := m[key]; ok {
-		if s, ok := v.(string); ok {
-			return s
-		}
-	}
-	return ""
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.done != nil
 }

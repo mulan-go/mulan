@@ -3,13 +3,83 @@ package http
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/mulan-go/mulan/heartbeat/core"
+	"github.com/mulan-go/mulan/heartbeat/store"
 )
+
+func TestClientHandlerRoundTrip(t *testing.T) {
+	s := store.NewMemoryStore(core.WithAutoCleanup(false))
+	defer s.Close()
+	r := gin.New()
+	NewHandler(s, &core.ServerInfo{ID: "local"}, nil).RegisterRoutes(r)
+	server := httptest.NewServer(r)
+	defer server.Close()
+	client := NewClient(&ClientConfig{ServerURL: server.URL, ClientID: "agent"})
+	client.OnConnected(func(info *core.ServerInfo) { info.ID = "changed" })
+	if err := client.Register(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if client.ClientID() != "agent" || client.ServerInfo().ID != "local" {
+		t.Fatalf("unexpected registration: %q, %+v", client.ClientID(), client.ServerInfo())
+	}
+	reply, err := client.Heartbeat(t.Context(), map[string]string{"zone": "east"})
+	if err != nil || !reply.OK || reply.Clients != 1 || reply.Server.ID != "local" {
+		t.Fatalf("heartbeat = %+v, %v", reply, err)
+	}
+	if err := client.Unregister(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := s.Count(t.Context()); err != nil || count != 0 {
+		t.Fatalf("clients after unregister = %d, %v", count, err)
+	}
+}
+
+func TestClientInvalidRegistration(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"code":0,"data":{}}`)
+	}))
+	defer server.Close()
+	client := NewClient(&ClientConfig{ServerURL: server.URL, ClientID: "original"})
+	if err := client.Register(t.Context()); err == nil || client.ClientID() != "original" {
+		t.Fatalf("invalid registration: %q, %v", client.ClientID(), err)
+	}
+}
+
+func TestClientStopCancelsHeartbeat(t *testing.T) {
+	received := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/heartbeat/unregister" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		received <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client := NewClient(&ClientConfig{ServerURL: server.URL, HeartbeatPeriod: time.Millisecond})
+	if err := client.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-received:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no heartbeat")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := client.Stop(ctx); err != nil || client.IsRunning() {
+		t.Fatalf("stop failed: %v", err)
+	}
+}
 
 func TestClient_NewClient(t *testing.T) {
 	client := NewClient(nil)

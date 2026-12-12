@@ -12,9 +12,8 @@ import (
 func NewLogger(isDebug bool) gLogger.Interface {
 	logger := zapgorm2.New(zap.L())
 	logger.IgnoreRecordNotFoundError = true
-	logger.SetAsDefault()
 	if isDebug {
-		logger.LogMode(gLogger.Info)
+		return logger.LogMode(gLogger.Info)
 	}
 	return logger
 }
@@ -31,7 +30,7 @@ func DefaultConfig() *gorm.Config {
 func New(dialector gorm.Dialector, cfg *Config,
 	opts ...gorm.Option) (*gorm.DB, error) {
 	// Open
-	db, err := gorm.Open(dialector, append(opts, DefaultConfig())...)
+	db, err := gorm.Open(dialector, append([]gorm.Option{DefaultConfig()}, opts...)...)
 	if err != nil {
 		zap.L().Error("Failed to open db",
 			zap.String("name", dialector.Name()),
@@ -40,7 +39,7 @@ func New(dialector gorm.Dialector, cfg *Config,
 		return nil, err
 	}
 	// sql.DB Config
-	if cfg.Conn != nil {
+	if cfg != nil && cfg.Conn != nil {
 		sqlDB, err := db.DB()
 		if err != nil {
 			zap.L().Warn("Failed to get sql.db", zap.Error(err))
@@ -50,7 +49,7 @@ func New(dialector gorm.Dialector, cfg *Config,
 			sqlDB.SetConnMaxLifetime(time.Duration(cfg.Conn.Lifetime) * time.Second) // 最大可复用时间
 		}
 	}
-	if cfg.Debug {
+	if cfg != nil && cfg.Debug {
 		db = db.Debug()
 	}
 	return db, nil

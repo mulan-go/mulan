@@ -126,8 +126,8 @@ log.NewWithConfig(cfg *Config, name ...string) (*Logger, error)
 - 可以自定义日志级别
 - 可以独立配置控制台级别与格式
 - 可以配置多个输出适配器
-- 会替换全局 logger
-- 无法解析或无法创建的单个适配器会被跳过；控制台输出仍然保留
+- 全部适配器初始化成功后才会替换全局 logger
+- 任意适配器初始化失败时返回带序号的错误，并关闭已创建的适配器
 
 示例：
 
@@ -153,7 +153,7 @@ logger.Close() error
 说明：
 
 - 会关闭文件写入器
-- 会关闭 HTTP 异步写入器
+- HTTP 写入器会在 `timeout` 内排空队列，发送失败或超时会返回错误
 - 建议在服务退出前调用
 
 ---
@@ -226,6 +226,7 @@ Adaptors: []string{
 | `buffer-size` | 异步缓冲区大小     |
 | `batch-size`  | 批量发送条数       |
 | `max-retries` | 最大重试次数       |
+| `ca-file` | HTTPS 默认使用系统信任库，可额外指定 PEM 格式的 CA 证书 |
 
 特点：
 

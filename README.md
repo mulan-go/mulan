@@ -25,7 +25,7 @@ Mulan 是一组面向 Go 服务开发的轻量组件，覆盖应用启动、配�
 
 ## 安装
 
-本仓库的开发环境使用 **Go 1.26.5 或更高版本**，具体要求见各模块的 `go.mod`。
+本仓库的工作区和全部模块均要求 **Go 1.27.5 或更高版本**。
 
 在已有 Go 项目中按需安装模块：
 
@@ -164,7 +164,7 @@ for module in app auth captcha dbx heartbeat log passwd rdb req rsp vault web; d
 done
 ```
 
-部分 Redis 集成测试需要可用的 Redis 服务，可通过 `REDIS_ADDR` 配置地址；服务不可用时，这些测试会跳过。
+要运行全部 Redis 集成测试，请将 `REDIS_ADDR` 指向独立的测试实例，例如 `127.0.0.1:6379`。在模块目录中执行 `GOWORK=off go test -mod=readonly ./...` 可验证该模块能否独立构建和测试。
 
 各模块独立发布，Git 标签使用 `<模块名>/vX.Y.Z` 格式，例如 `app/vX.Y.Z`。本地跨模块开发由 `go.work` 关联工作区内的源码。
 

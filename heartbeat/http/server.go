@@ -69,6 +69,11 @@ func (h *Handler) ServerInfo() *core.ServerInfo { return h.serverInfo }
 // Store 获取存储实例
 func (h *Handler) Store() core.Store { return h.store }
 
+// RegisterRoutes 使用客户端默认的 /heartbeat 前缀。
+func (h *Handler) RegisterRoutes(r gin.IRouter) {
+	h.RegisterRoutesWithPrefix(r, "/heartbeat")
+}
+
 // RegisterRoutesWithPrefix 注册路由到指定前缀
 // 所有接口统一使用 POST 方法
 func (h *Handler) RegisterRoutesWithPrefix(r gin.IRouter, prefix string) {

@@ -117,7 +117,6 @@ func NewWebService(cfg *WebConfig) *WebService {
 	return &WebService{
 		engine: engine,
 		server: &http.Server{
-			Addr:    fmt.Sprintf(":%d", cfg.Port),
 			Handler: engine,
 		},
 		cfg: cfg,
@@ -125,8 +124,12 @@ func NewWebService(cfg *WebConfig) *WebService {
 }
 
 func (w *WebService) Serve() error {
-	go w.server.ListenAndServe()
-	return nil
+	w.server.Addr = fmt.Sprintf("127.0.0.1:%d", w.cfg.Port)
+	err := w.server.ListenAndServe()
+	if err == http.ErrServerClosed {
+		return nil
+	}
+	return err
 }
 
 func (w *WebService) Shutdown(ctx context.Context) error {
@@ -140,7 +143,7 @@ func (w *WebService) Close() error {
 }
 
 func main() {
-	conf := &Config{}
+	conf := &Config{Web: WebConfig{Port: 8080}}
 
 	meta := &mulan.Meta{
 		ID:          "com.example.demo",
@@ -172,6 +175,8 @@ func main() {
 1. 命令行参数指定 `-c` / `--config`
 2. 当前目录下默认配置文件 `config.*`
 3. 环境变量
+
+默认配置文件缺失时仍可使用环境变量和命令行参数。显式指定的文件无法读取，或配置文件格式有误时，`Execute` 会在启动服务前返回错误。
 
 ### 默认内置参数
 
@@ -301,13 +306,9 @@ app.SetLogger(logger)
 2. 注册服务
 3. 加载配置
 4. 执行 `preInit`
-5. 调用所有服务的 `Serve()`
-6. 监听退出信号
-7. 收到信号后执行：
-   - `SIGTERM`：调用 `Shutdown(ctx)`
-   - 中断信号：调用 `Close()`
-
-这让服务既能支持快速退出，也能支持优雅关闭。
+5. 并行调用所有服务的 `Serve()`，任一服务返回错误时调用 `Close()` 并返回错误
+6. 收到 `SIGTERM` 或执行上下文被取消时，使用独立的 10 秒超时调用 `Shutdown(ctx)`
+7. 收到中断信号时调用 `Close()`
 
 ## 推荐项目结构
 

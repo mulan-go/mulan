@@ -27,8 +27,12 @@ type (
 var _ service.Servicer = (*WebService)(nil)
 
 func (w *WebService) Serve() error {
-	go w.server.ListenAndServe()
-	return nil
+	w.server.Addr = fmt.Sprintf("127.0.0.1:%d", w.cfg.Port)
+	err := w.server.ListenAndServe()
+	if err == http.ErrServerClosed {
+		return nil
+	}
+	return err
 }
 
 func (w *WebService) Shutdown(ctx context.Context) error {
@@ -48,7 +52,6 @@ func NewWebService(cfg *WebConfig, route func(gin.IRouter)) *WebService {
 		engine: engine,
 		server: &http.Server{
 			Handler: engine,
-			Addr:    fmt.Sprintf(":%d", cfg.Port),
 		},
 		cfg: cfg,
 	}
@@ -63,7 +66,7 @@ var (
 	Commit  string = "dev"
 	BuildAt string = time.Now().Format(time.RFC3339)
 
-	Conf = &Config{}
+	Conf = &Config{Web: WebConfig{Port: 8080}}
 )
 
 func Example() {

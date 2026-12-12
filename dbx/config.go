@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/spf13/pflag"
-	"go.uber.org/zap"
 )
 
 func FlagSet(name string) *pflag.FlagSet {
@@ -30,8 +29,9 @@ type (
 		Lifetime int `json:"lifetime" yaml:"lifetime"`
 	}
 	Config struct {
-		_url   *url.URL
-		scheme string `json:"-" yaml:"-"`
+		sourceDSN string
+		parsedDSN string
+		scheme    string `json:"-" yaml:"-"`
 
 		Conn    *ConnConfig       `json:"conn" yaml:"conn"`
 		Args    map[string]string `json:"args" yaml:"args"`
@@ -55,66 +55,78 @@ func (c *Config) WithArgs(k, v string) *Config {
 }
 
 func (c *Config) Parse() *Config {
-	dsnURL, err := url.Parse(c.DSN)
-	if err != nil {
-		if strings.HasPrefix(c.DSN, "sqlite") &&
-			strings.Contains(c.DSN, ":memory:") {
-			c.scheme = "sqlite3"
-			c.DSN = ":memory:"
+	// Keep the input URL so Parse can be called again after changing overrides.
+	if c.DSN != c.parsedDSN {
+		c.sourceDSN = c.DSN
+	}
+	c.scheme = ""
+	source := c.sourceDSN
+	scheme, path, ok := strings.Cut(source, "://")
+	if ok && (scheme == "sqlite3" || scheme == "sqlite") {
+		// SQLite's :memory: is not a valid URL host.
+		name, query, _ := strings.Cut(path, "?")
+		name, err := url.PathUnescape(name)
+		if err != nil || name == "" {
 			return c
 		}
-		zap.L().Error("parse dsn fail", zap.Error(err))
-		return c
-	}
-
-	c.scheme = dsnURL.Scheme
-
-	if dsnURL.Scheme == "sqlite3" {
-		if dsnURL.Host == ":memory:" {
-			c.DSN = ":memory:"
-		} else {
-			c.DSN = filepath.Join(".", dsnURL.Host, dsnURL.Path)
+		c.scheme = scheme
+		c.DSN = filepath.FromSlash(name)
+		if q := c.query(query); q != "" {
+			c.DSN += "?" + q
 		}
+		c.parsedDSN = c.DSN
 		return c
 	}
 
-	_user := dsnURL.User.Username()
-	_pass, _ := dsnURL.User.Password()
+	u, err := url.Parse(source)
+	if err != nil {
+		return c
+	}
+	c.scheme = u.Scheme
+	user := u.User.Username()
+	pass, _ := u.User.Password()
 	if c.User != "" {
-		_user = c.User
+		user = c.User
 	}
 	if c.Pass != "" {
-		_pass = c.Pass
-	}
-	if _user != "" || _pass != "" {
-		dsnURL.User = url.UserPassword(_user, _pass)
+		pass = c.Pass
 	}
 	if c.Name != "" {
-		dsnURL.Path = "/" + c.Name
+		u.Path = "/" + c.Name
 	}
-	if c.Args != nil {
-		query := dsnURL.Query()
-		for k, v := range c.Args {
-			query.Set(k, v)
+	u.RawQuery = c.query(u.RawQuery)
+	if u.Scheme == "mysql" {
+		// The MySQL driver expects raw credentials and an escaped database name.
+		host := u.Host
+		if !strings.HasPrefix(host, "tcp(") && !strings.HasPrefix(host, "unix(") {
+			host = "tcp(" + host + ")"
 		}
-		dsnURL.RawQuery = query.Encode()
-	}
-	dsn := dsnURL.String()
-	switch dsnURL.Scheme {
-	case "mysql":
-		if strings.HasPrefix(dsnURL.Host, "/") {
-			dsnURL.Host = "unix(" + dsnURL.Host + ")"
-		} else {
-			if !strings.Contains(dsnURL.Host, "tcp") {
-				dsnURL.Host = "tcp(" + dsnURL.Host + ")"
-			}
+		c.DSN = host + "/" + url.PathEscape(strings.TrimPrefix(u.Path, "/"))
+		if user != "" || pass != "" {
+			c.DSN = user + ":" + pass + "@" + c.DSN
 		}
-		dsn = dsnURL.String()
-		dsn, _ = strings.CutPrefix(dsn, "mysql://")
-	case "postgres":
+		if u.RawQuery != "" {
+			c.DSN += "?" + u.RawQuery
+		}
+	} else {
+		if user != "" || pass != "" {
+			u.User = url.UserPassword(user, pass)
+		}
+		c.DSN = u.String()
 	}
-	c.DSN = dsn
+	c.parsedDSN = c.DSN
 	return c
+}
+
+func (c *Config) query(raw string) string {
+	if len(c.Args) == 0 {
+		return raw
+	}
+	query, _ := url.ParseQuery(raw)
+	for k, v := range c.Args {
+		query.Set(k, v)
+	}
+	return query.Encode()
 }
 
 func (c *Config) String() string { return c.DSN }

@@ -2,10 +2,12 @@ package log_test
 
 import (
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -318,6 +320,13 @@ func TestLogHTTP(t *testing.T) {
 				var server *httptest.Server
 				if scheme == "https" {
 					server = httptest.NewTLSServer(handler)
+					caFile := filepath.Join(t.TempDir(), "ca.pem")
+					cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+					if err := os.WriteFile(caFile, cert, 0600); err != nil {
+						server.Close()
+						t.Fatal(err)
+					}
+					tt.query += "&ca-file=" + url.QueryEscape(caFile)
 				} else {
 					server = httptest.NewServer(handler)
 				}

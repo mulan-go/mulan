@@ -1,7 +1,9 @@
 package rdb
 
 import (
+	"net"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/pflag"
 )
@@ -26,6 +28,8 @@ type Config struct {
 
 func (c *Config) FlagSet(name string) *pflag.FlagSet { return FlagSet(name) }
 
-func (c *Config) Addr() string { return c.Host + ":" + strconv.Itoa(c.Port) }
+func (c *Config) Addr() string {
+	return net.JoinHostPort(strings.Trim(c.Host, "[]"), strconv.Itoa(c.Port))
+}
 
 func (c *Config) R() *Config { return c }

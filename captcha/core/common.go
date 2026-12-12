@@ -58,9 +58,13 @@ func DefaultCaptcha() *Captcha {
 		front:    color.Black,
 		fontSize: fontSize,
 		fontFace: DefaultFontFace(fontSize),
-		expire:   300,
-		line:     6,
-		point:    100,
+		Generator: func() (string, string) {
+			code := RandomCode()
+			return code, code
+		},
+		expire: 300,
+		line:   6,
+		point:  100,
 	}
 }
 

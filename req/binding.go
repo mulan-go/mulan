@@ -25,6 +25,9 @@ func (v *defaultValidator) ValidateStruct(obj any) error {
 	value := reflect.ValueOf(obj)
 	switch value.Kind() {
 	case reflect.Pointer:
+		if value.IsNil() {
+			return nil
+		}
 		return v.ValidateStruct(value.Elem().Interface())
 	case reflect.Slice, reflect.Array:
 		validateRet := make(binding.SliceValidationError, 0)
@@ -44,52 +47,43 @@ func (v *defaultValidator) ValidateStruct(obj any) error {
 	}
 }
 
-func Bind(c *gin.Context, obj any) (err error) {
-	// Bind Path Params
-	if len(c.Params) > 0 {
-		m := make(map[string][]string, len(c.Params))
-		for _, v := range c.Params {
-			m[v.Key] = []string{v.Value}
-		}
-		if err := binding.Uri.BindUri(m, obj); err != nil {
-			return c.Error(err)
-		}
-	}
-	// Bind Body
-	err = binding.Default(c.Request.Method, c.ContentType()).Bind(c.Request, obj)
-	if err != nil {
+// Bind reports decoding errors immediately and validates the combined input.
+func Bind(c *gin.Context, obj any) error {
+	if err := bind(c, obj, true); err != nil {
 		return c.Error(err)
 	}
-	// Bind Query
-	err = binding.Query.Bind(c.Request, obj)
-	if err != nil {
-		return c.Error(err)
-	}
-	if err := ApplyDefaults(obj); err != nil {
-		return c.Error(err)
-	}
-	return binding.Validator.ValidateStruct(obj)
+	return nil
 }
 
-// ShouldBind 从多个来源(path/body/query)绑定数据到同一个结构体
-// 设计意图：尽力绑定模式，忽略各来源的绑定错误，最终只返回验证结果
-// 适用场景：同一个 Req 结构体需要同时接收路径参数、请求体和查询参数
+// ShouldBind 忽略单个来源的绑定错误，应用默认值后校验最终结果。
 func ShouldBind(c *gin.Context, obj any) error {
-	// Bind Path Params (忽略错误，允许来源为空)
+	return bind(c, obj, false)
+}
+
+func bind(c *gin.Context, obj any, strict bool) error {
 	if len(c.Params) > 0 {
-		m := make(map[string][]string, len(c.Params))
-		for _, v := range c.Params {
-			m[v.Key] = []string{v.Value}
+		params := make(map[string][]string, len(c.Params))
+		for _, p := range c.Params {
+			params[p.Key] = []string{p.Value}
 		}
-		_ = binding.Uri.BindUri(m, obj)
+		if err := binding.MapFormWithTag(obj, params, "uri"); strict && err != nil {
+			return err
+		}
 	}
-	// Bind Body (忽略错误，允许无 body)
-	_ = binding.Default(c.Request.Method, c.ContentType()).Bind(c.Request, obj)
-	// Bind Query (忽略错误，允许无 query)
-	_ = binding.Query.Bind(c.Request, obj)
+	// Gin body decoders also validate. Only defer validation failures, never
+	// syntax or conversion errors from decoding the body.
+	if err := binding.Default(c.Request.Method, c.ContentType()).Bind(c.Request, obj); strict && err != nil {
+		switch err.(type) {
+		case v.ValidationErrors, binding.SliceValidationError:
+		default:
+			return err
+		}
+	}
+	if err := binding.MapFormWithTag(obj, c.Request.URL.Query(), "form"); strict && err != nil {
+		return err
+	}
 	if err := ApplyDefaults(obj); err != nil {
 		return err
 	}
-	// 只返回验证错误
 	return binding.Validator.ValidateStruct(obj)
 }

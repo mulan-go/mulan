@@ -2,6 +2,7 @@ package mulan
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/go-viper/mapstructure/v2"
@@ -14,7 +15,12 @@ import (
 	"github.com/mulan-go/mulan/app/service"
 )
 
-func UnmarshalConfigOpt(dc *mapstructure.DecoderConfig) { dc.TagName = "json" }
+func UnmarshalConfigOpt(dc *mapstructure.DecoderConfig) {
+	dc.TagName = "json"
+	dc.MatchName = func(key, field string) bool {
+		return strings.EqualFold(strings.ReplaceAll(key, "-", "_"), strings.ReplaceAll(field, "-", "_"))
+	}
+}
 
 type (
 	ActionFunc  func(cmd *cobra.Command, args []string) error
@@ -31,12 +37,13 @@ type (
 	}
 	App struct {
 		*Meta
-		debug   int
-		rootCmd *cobra.Command
-		preInit PreInitFunc
-		log     *zap.Logger
-		conf    any
-		srvs    []service.Servicer
+		debug     int
+		rootCmd   *cobra.Command
+		bindFlags bool
+		preInit   PreInitFunc
+		log       *zap.Logger
+		conf      any
+		srvs      []service.Servicer
 
 		versionCmd *cobra.Command
 	}
@@ -98,6 +105,7 @@ func (app *App) AddFlagSet(fs ...*pflag.FlagSet) *App {
 
 // BindFlags 绑定 rootCmd 的 flags 到 viper（可选调用）
 func (app *App) BindFlags() *App {
+	app.bindFlags = true
 	_ = viper.BindPFlags(app.rootCmd.PersistentFlags())
 	_ = viper.BindPFlags(app.rootCmd.Flags())
 	return app
@@ -106,20 +114,28 @@ func (app *App) BindFlags() *App {
 func loadConfig(app *App) func(cmd *cobra.Command, args []string) (err error) {
 	return func(cmd *cobra.Command, args []string) (err error) {
 		fs := cmd.Flags()
+		if app.bindFlags {
+			// Exact JSON keys win over MatchName during decoding. Bind only
+			// explicit overrides here so a flag default cannot hide a file value.
+			fs.Visit(func(f *pflag.Flag) {
+				if strings.Contains(f.Name, "-") {
+					_ = viper.BindPFlag(strings.ReplaceAll(f.Name, "-", "_"), f)
+				}
+			})
+		}
 		configPath, _ := fs.GetString("config")
-		configSource := "env"
 		if configPath != "" {
-			configSource = "args"
 			viper.SetConfigFile(configPath)
 		} else {
 			viper.AddConfigPath(".")
 			viper.SetConfigName("config")
 			viper.SetConfigType("")
 		}
-		err = viper.ReadInConfig()
-		if err != nil {
-			app.log.Warn("Failed to read config", zap.String("source", viper.ConfigFileUsed()), zap.Error(err))
-			configSource = ""
+		if err := viper.ReadInConfig(); err != nil {
+			var missing viper.ConfigFileNotFoundError
+			if configPath != "" || !errors.As(err, &missing) {
+				return err
+			}
 		}
 		// Viper config unmarshal to app.conf
 		err = app.UnmarshalConfig(app.conf)
@@ -127,7 +143,7 @@ func loadConfig(app *App) func(cmd *cobra.Command, args []string) (err error) {
 			app.log.Error("Failed to unmarshal config", zap.Error(err))
 			return err
 		}
-		app.log.Info("Config loaded from", zap.String("source", configSource))
+		app.log.Info("Config loaded", zap.String("source", viper.ConfigFileUsed()))
 		return nil
 	}
 }

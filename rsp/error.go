@@ -33,10 +33,10 @@ func New(system SystemCode, biz BizCode, code int, msg string) *AppError {
 func newAppError(code int, msg string) *AppError {
 	c := &AppError{Code: code, Msg: msg}
 	lock.Lock()
+	defer lock.Unlock()
 	if _c, ok := Errors[code]; ok {
 		panic(fmt.Sprintf("code %d is duplicate, found: %+v", code, _c))
 	}
 	Errors[code] = c
-	lock.Unlock()
 	return c
 }

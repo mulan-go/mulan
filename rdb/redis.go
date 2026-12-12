@@ -2,7 +2,7 @@ package rdb
 
 import (
 	"context"
-	"fmt"
+	"errors"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -10,19 +10,20 @@ import (
 var Nil = redis.Nil
 
 func New(cfg *Config) (*redis.Client, error) {
+	if cfg == nil {
+		return nil, errors.New("missing Redis config")
+	}
 	rdb := redis.NewClient(&redis.Options{
-		Addr:     fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
+		Addr:     cfg.Addr(),
 		Password: cfg.Pass,
 		DB:       cfg.DB,
-		OnConnect: func(ctx context.Context, cn *redis.Conn) error {
-			return nil
-		},
 	})
 	if cfg.Debug {
 		rdb.AddHook(DebugHook{})
 	}
 	err := rdb.Ping(context.Background()).Err()
 	if err != nil {
+		_ = rdb.Close()
 		return nil, err
 	}
 	return rdb, nil

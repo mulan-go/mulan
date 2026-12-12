@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -48,12 +49,12 @@ var upgrader = websocket.Upgrader{
 type Server struct {
 	cfg        *ServerConfig
 	serverInfo *core.ServerInfo
-	store      core.Store
 	hub        *Hub
 	engine     *gin.Engine
 	httpServer *http.Server
 	log        *zap.Logger
-	stopCh     chan struct{}
+	buildOnce  sync.Once
+	startOnce  sync.Once
 }
 
 // NewServer 创建 WebSocket 服务
@@ -75,11 +76,14 @@ func NewServer(cfg *ServerConfig, store core.Store, serverInfo *core.ServerInfo)
 
 	return &Server{
 		cfg:        cfg,
-		store:      store,
 		serverInfo: serverInfo,
 		hub:        hub,
 		log:        zap.L().Named("heartbeat-ws"),
-		stopCh:     make(chan struct{}),
+		httpServer: &http.Server{
+			ReadTimeout:  30 * time.Second,
+			WriteTimeout: 30 * time.Second,
+			IdleTimeout:  120 * time.Second,
+		},
 	}
 }
 
@@ -97,6 +101,11 @@ func (s *Server) Hub() *Hub {
 
 // Build 构建 WebSocket 服务
 func (s *Server) Build() *Server {
+	s.buildOnce.Do(s.build)
+	return s
+}
+
+func (s *Server) build() {
 	if s.cfg.Debug {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -109,21 +118,20 @@ func (s *Server) Build() *Server {
 	// 注册路由
 	s.registerRoutes()
 
-	addr := net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
-	s.httpServer = &http.Server{
-		Addr:         addr,
-		Handler:      s.engine,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  120 * time.Second,
-	}
+	s.httpServer.Addr = net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
+	s.httpServer.Handler = s.engine
+}
 
-	return s
+func (s *Server) path() string {
+	if s.cfg.Path == "" {
+		return "/ws"
+	}
+	return s.cfg.Path
 }
 
 // registerRoutes 注册路由
 func (s *Server) registerRoutes() {
-	s.engine.GET(s.cfg.Path, s.handleWebSocket)
+	s.RegisterRoutes(s.engine)
 	s.engine.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"status":    "ok",
@@ -135,11 +143,18 @@ func (s *Server) registerRoutes() {
 
 // RegisterRoutes 注册路由到外部 Gin 引擎
 func (s *Server) RegisterRoutes(r gin.IRouter) {
-	r.GET(s.cfg.Path, s.handleWebSocket)
+	r.GET(s.path(), s.handleWebSocket)
 }
 
 // handleWebSocket 处理 WebSocket 连接
 func (s *Server) handleWebSocket(c *gin.Context) {
+	s.start()
+	select {
+	case <-s.hub.stopCh:
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	default:
+	}
 	// 升级连接
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
@@ -159,24 +174,12 @@ func (s *Server) handleWebSocket(c *gin.Context) {
 		clientName = "ws-client"
 	}
 
-	// 注册到存储
-	if s.store != nil {
-		client := &core.ClientInfo{
-			ID:       clientID,
-			Name:     clientName,
-			IP:       c.ClientIP(),
-			Metadata: make(map[string]string),
-		}
-		if err := s.store.Register(c.Request.Context(), client); err != nil {
-			s.log.Warn("Failed to register client to store", zap.Error(err))
-		}
-	}
-
-	// 创建连接包装
 	wsConn := NewConn(clientID, conn, s.hub)
-
-	// 注册到 Hub
-	s.hub.register <- wsConn
+	info := &core.ClientInfo{ID: clientID, Name: clientName, IP: c.ClientIP(), Metadata: make(map[string]string)}
+	if !s.hub.attach(c.Request.Context(), wsConn, info) {
+		wsConn.Close()
+		return
+	}
 
 	// 发送欢迎消息
 	welcomeMsg := &core.WSMessage{
@@ -191,51 +194,33 @@ func (s *Server) handleWebSocket(c *gin.Context) {
 	// 启动读写协程
 	go wsConn.writePump()
 	wsConn.readPump()
-
-	// 连接关闭后从存储中注销
-	if s.store != nil {
-		_ = s.store.Unregister(context.Background(), clientID)
-	}
 }
 
-// Serve 启动服务
+func (s *Server) start() {
+	s.startOnce.Do(func() {
+		s.hub.Run()
+		if s.cfg.BroadcastInterval > 0 {
+			go s.broadcastLoop()
+		}
+	})
+}
+
+// Serve 启动服务，直到服务关闭或监听失败。
 func (s *Server) Serve() error {
-	if s.engine == nil {
-		s.Build()
-	}
-
-	// 启动 Hub
-	s.hub.Run()
-
-	// 启动广播协程
-	if s.cfg.BroadcastInterval > 0 {
-		go s.broadcastLoop()
-	}
-
+	s.Build()
+	s.start()
+	defer s.hub.Stop()
 	s.log.Info("WebSocket Heartbeat Server starting",
 		zap.String("host", s.cfg.Host),
 		zap.Int("port", s.cfg.Port),
-		zap.String("path", s.cfg.Path),
+		zap.String("path", s.path()),
 	)
 
-	errCh := make(chan error, 1)
-	go func() {
-		err := s.httpServer.ListenAndServe()
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-		errCh <- err
-	}()
-
-	select {
-	case err := <-errCh:
-		return err
-	case <-time.After(3 * time.Second):
-		s.log.Info("WebSocket Heartbeat Server listening",
-			zap.String("addr", s.httpServer.Addr),
-		)
+	err := s.httpServer.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
+	return err
 }
 
 // broadcastLoop 定时广播
@@ -247,7 +232,7 @@ func (s *Server) broadcastLoop() {
 		select {
 		case <-ticker.C:
 			s.hub.BroadcastServerInfo()
-		case <-s.stopCh:
+		case <-s.hub.stopCh:
 			return
 		}
 	}
@@ -255,14 +240,12 @@ func (s *Server) broadcastLoop() {
 
 // Shutdown 优雅关闭
 func (s *Server) Shutdown(ctx context.Context) error {
-	close(s.stopCh)
 	s.hub.Stop()
 	return s.httpServer.Shutdown(ctx)
 }
 
 // Close 关闭服务
 func (s *Server) Close() error {
-	close(s.stopCh)
 	s.hub.Stop()
 	return s.httpServer.Close()
 }

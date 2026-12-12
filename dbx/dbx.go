@@ -10,10 +10,13 @@ import (
 )
 
 func Auto(cfg *Config) (*gorm.DB, error) {
-	cfg.Parse()
-	gormCfg := &gorm.Config{
-		Logger: NewLogger(cfg.Debug),
+	if cfg == nil {
+		return nil, errors.New("missing database config")
 	}
+	local := *cfg
+	cfg = local.Parse()
+	gormCfg := DefaultConfig()
+	gormCfg.Logger = NewLogger(cfg.Debug)
 	var dialector gorm.Dialector
 	switch cfg.scheme {
 	case "mysql":
@@ -22,7 +25,6 @@ func Auto(cfg *Config) (*gorm.DB, error) {
 			DefaultStringSize:      255,
 			DontSupportRenameIndex: true,
 		})
-		return New(dialector, cfg, gormCfg)
 	case "postgres":
 		dialector = postgres.New(postgres.Config{
 			DSN:                  cfg.String(),

@@ -47,12 +47,8 @@ func defaultLogger(gl ginzap.ZapLogger) gin.HandlerFunc {
 			if c.Writer.Status() == http.StatusNotFound {
 				return true
 			}
-			for _, path := range loggerSkipPaths {
-				if strings.HasSuffix(c.Request.URL.Path, path) {
-					return true
-				}
-			}
-			return false
+			path := c.Request.URL.Path
+			return slices.Contains(loggerSkipPaths, path) || strings.HasPrefix(path, "/pprof/")
 		},
 		Context: func(c *gin.Context) []zap.Field {
 			fields := []zapcore.Field{

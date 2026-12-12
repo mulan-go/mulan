@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"time"
 
@@ -30,7 +31,7 @@ func NewMemoryStore(opts ...core.StoreOption) *MemoryStore {
 		stopCh: make(chan struct{}),
 	}
 
-	if cfg.AutoCleanup {
+	if cfg.AutoCleanup && cfg.CleanupInterval > 0 {
 		s.startCleanup()
 	}
 
@@ -67,7 +68,7 @@ func (s *MemoryStore) Register(ctx context.Context, client *core.ClientInfo) err
 	client.LastHeartbeat = now
 	client.Status = core.StatusOnline
 
-	s.clients.Store(client.ID, client)
+	s.clients.Store(client.ID, cloneClient(client))
 	return nil
 }
 
@@ -77,40 +78,42 @@ func (s *MemoryStore) Unregister(ctx context.Context, clientID string) error {
 		return core.ErrStoreClosed
 	}
 
-	if _, ok := s.clients.Load(clientID); !ok {
+	if _, ok := s.clients.LoadAndDelete(clientID); !ok {
 		return core.ErrClientNotFound
 	}
 
-	s.clients.Delete(clientID)
 	return nil
 }
 
-// Heartbeat 更新心跳
+func cloneClient(c *core.ClientInfo) *core.ClientInfo {
+	out := *c
+	out.Metadata = maps.Clone(c.Metadata)
+	return &out
+}
+
+// Heartbeat 发布新的快照，避免并发读写已返回的客户端数据。
 func (s *MemoryStore) Heartbeat(ctx context.Context, clientID string, metadata map[string]string) error {
 	if s.isClosed() {
 		return core.ErrStoreClosed
 	}
-
-	val, ok := s.clients.Load(clientID)
-	if !ok {
-		return core.ErrClientNotFound
-	}
-
-	client := val.(*core.ClientInfo)
-	client.LastHeartbeat = time.Now()
-	client.Status = core.StatusOnline
-
-	// 合并 metadata
-	if metadata != nil {
-		if client.Metadata == nil {
-			client.Metadata = make(map[string]string)
+	for {
+		current, ok := s.clients.Load(clientID)
+		if !ok {
+			return core.ErrClientNotFound
 		}
-		for k, v := range metadata {
-			client.Metadata[k] = v
+		next := cloneClient(current.(*core.ClientInfo))
+		next.LastHeartbeat = time.Now()
+		next.Status = core.StatusOnline
+		if len(metadata) > 0 {
+			if next.Metadata == nil {
+				next.Metadata = make(map[string]string)
+			}
+			maps.Copy(next.Metadata, metadata)
+		}
+		if s.clients.CompareAndSwap(clientID, current, next) {
+			return nil
 		}
 	}
-
-	return nil
 }
 
 // Get 获取单个客户端信息
@@ -124,7 +127,7 @@ func (s *MemoryStore) Get(ctx context.Context, clientID string) (*core.ClientInf
 		return nil, core.ErrClientNotFound
 	}
 
-	return val.(*core.ClientInfo), nil
+	return cloneClient(val.(*core.ClientInfo)), nil
 }
 
 // List 获取所有客户端列表
@@ -135,7 +138,7 @@ func (s *MemoryStore) List(ctx context.Context) ([]*core.ClientInfo, error) {
 
 	var clients []*core.ClientInfo
 	s.clients.Range(func(_, value interface{}) bool {
-		clients = append(clients, value.(*core.ClientInfo))
+		clients = append(clients, cloneClient(value.(*core.ClientInfo)))
 		return true
 	})
 
@@ -154,7 +157,7 @@ func (s *MemoryStore) ListOnline(ctx context.Context) ([]*core.ClientInfo, error
 	s.clients.Range(func(_, value interface{}) bool {
 		client := value.(*core.ClientInfo)
 		if !client.IsExpired(timeout) {
-			clients = append(clients, client)
+			clients = append(clients, cloneClient(client))
 		}
 		return true
 	})
@@ -204,21 +207,12 @@ func (s *MemoryStore) Cleanup(ctx context.Context, timeout time.Duration) (int, 
 	}
 
 	cleaned := 0
-	var toDelete []string
-
-	s.clients.Range(func(key, value interface{}) bool {
-		client := value.(*core.ClientInfo)
-		if client.IsExpired(timeout) {
-			toDelete = append(toDelete, key.(string))
+	s.clients.Range(func(key, value any) bool {
+		if value.(*core.ClientInfo).IsExpired(timeout) && s.clients.CompareAndDelete(key, value) {
 			cleaned++
 		}
 		return true
 	})
-
-	for _, id := range toDelete {
-		s.clients.Delete(id)
-	}
-
 	return cleaned, nil
 }
 

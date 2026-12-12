@@ -58,12 +58,21 @@ func (s *MemStore) Get(ctx context.Context, token string) (Data, error) {
 	if !data.expire.IsZero() && data.expire.Before(time.Now()) {
 		// 删除过期数据（需要写锁）
 		s.mu.Lock()
-		delete(s.data, token)
+		if s.data[token] == data {
+			delete(s.data, token)
+		}
 		s.mu.Unlock()
 		return nil, ErrTokenExpired
 	}
 
-	return data.data, nil
+	return copyData(data.data), nil
+}
+
+func copyData(v Data) Data {
+	if d, ok := v.(*DefaultData); ok {
+		return d.snapshot()
+	}
+	return v
 }
 
 func (s *MemStore) Save(ctx context.Context, v Data, lifetime ...time.Duration) error {
@@ -75,7 +84,7 @@ func (s *MemStore) Save(ctx context.Context, v Data, lifetime ...time.Duration) 
 		token = v.New()
 	}
 
-	data := &memData{data: v}
+	data := &memData{data: copyData(v)}
 	data.expire = s.calculateExpireTime(lifetime...)
 	s.data[token] = data
 	return nil

@@ -83,19 +83,18 @@ func (s *Session) Clear() error {
 		}
 	}
 
-	// 生成新token
-	s.token = s.data.New()
-	s.loaded = false
-
-	// 保存新session
-	return s.store.Save(s.ctx, s.data)
+	// 仅在后续 Save 成功时发布新会话。
+	s.token = s.data.Clear().New()
+	s.loaded = true
+	s.IsNil = true
+	return nil
 }
 
 // Delete 删除指定key
 func (s *Session) Delete(key string) error {
 	data := s.Data()
 	data.Delete(key)
-	return s.store.Save(s.ctx, data)
+	return s.Save()
 }
 
 func (s *Session) Get(key string) any            { return s.Data().Get(key) }
@@ -110,12 +109,15 @@ func (s *Session) SetValues(key string, val any) { s.Data().SetValues(key, val) 
 func (s *Session) Save(lifetime ...time.Duration) error {
 	data := s.Data()
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.token == "" {
 		s.token = data.New()
 	}
-	s.mu.Unlock()
-
-	return s.store.Save(s.ctx, data, lifetime...)
+	if err := s.store.Save(s.ctx, data, lifetime...); err != nil {
+		return err
+	}
+	s.IsNil = false
+	return nil
 }
 
 func (s *Session) MarshalJSON() ([]byte, error) {

@@ -89,7 +89,7 @@ func random.NewRandom(
 ) *random.Random
 ```
 
-`count <= 0` 时按 6 个字符处理。当前版本应传入非零字符集，例如：
+`count <= 0` 时按 6 个字符处理。使用按位或组合多个字符集。
 
 ```go
 captcha.SetGlobal(random.NewRandom(
@@ -98,7 +98,7 @@ captcha.SetGlobal(random.NewRandom(
 ))
 ```
 
-不要单独传 `random.LetterDigits`：当前代码中它是零值，不能启用数字字符集。
+单独传 `random.LetterDigits` 可生成纯数字验证码。旧配置的零值也会使用数字字符集。
 
 ### 可选项
 

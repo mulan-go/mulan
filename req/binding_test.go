@@ -3,14 +3,59 @@ package req_test
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 
 	"github.com/mulan-go/mulan/req"
 )
+
+func TestPaginationAvoidsOverflow(t *testing.T) {
+	p := req.PaginationReq{Page: math.MaxInt, Size: 100}
+	start, end := p.StartEnd()
+	offset, limit := p.FindPage()
+	if start < 0 || end <= start || end-start != 100 || offset != start || limit != 100 {
+		t.Fatalf("invalid page %d..%d, offset %d, limit %d", start, end, offset, limit)
+	}
+}
+
+func TestBindValidatesCombinedInput(t *testing.T) {
+	for _, tt := range []struct {
+		path, query, body string
+		valid             bool
+	}{
+		{"12", "?sort=name", `{"name":"hello"}`, true},
+		{"bad", "?sort=name", `{"name":"hello"}`, false},
+		{"12", "?sort=name", `{"name":`, false},
+		{"12", "?sort=name&page=bad", `{"name":"hello"}`, false},
+		{"12", "", `{"name":"hello"}`, false},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Params = gin.Params{{Key: "id", Value: tt.path}}
+		c.Request = httptest.NewRequest(http.MethodPost, "/"+tt.path+tt.query, bytes.NewBufferString(tt.body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		var input struct {
+			ID   int    `uri:"id" binding:"required"`
+			Name string `json:"name" binding:"required"`
+			Sort string `form:"sort" binding:"required"`
+			Page int    `form:"page" default:"4" binding:"min=1"`
+		}
+		err := req.Bind(c, &input)
+		if (err == nil) != tt.valid || (tt.valid && input.Page != 4) {
+			t.Errorf("Bind(%+v) = %+v, %v", tt, input, err)
+		}
+	}
+}
+
+func TestValidateNilPointer(t *testing.T) {
+	if err := binding.Validator.ValidateStruct([]*User{nil}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 type User struct {
 	Name string `json:"name" form:"name"`

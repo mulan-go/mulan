@@ -4,8 +4,68 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
+
+func TestDriverDSNRoundTrip(t *testing.T) {
+	for _, tt := range []struct{ source, want string }{
+		{"sqlite:///tmp/app%20test.db?mode=ro", "/tmp/app test.db?mode=ro"},
+		{"sqlite3://data/app.db?mode=ro", "data/app.db?mode=ro"},
+		{"sqlite://:memory:?cache=private", ":memory:?cache=private"},
+		{"mysql://user:a%40b%3Ac@localhost/db", "user:a@b:c@tcp(localhost)/db"},
+	} {
+		c := &Config{DSN: tt.source}
+		for range 2 {
+			if c.Parse().String() != tt.want || c.scheme == "" {
+				t.Fatalf("%s: got %s", tt.source, c.DSN)
+			}
+		}
+		if !strings.Contains(c.WithArgs("extra", "true").Parse().String(), "extra=true") {
+			t.Fatal("override ignored")
+		}
+	}
+}
+
+func TestNewAppliesGORMOptions(t *testing.T) {
+	db, err := New(sqlite.Open(":memory:"), nil, &gorm.Config{SkipDefaultTransaction: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if !db.SkipDefaultTransaction {
+		t.Fatal("GORM option overwritten")
+	}
+}
+
+func TestAutoReusesConfig(t *testing.T) {
+	if _, err := Auto(nil); err == nil {
+		t.Fatal("nil database config accepted")
+	}
+	cfg := (&Config{DSN: "sqlite://:memory:"}).Parse()
+	for range 2 {
+		db, err := Auto(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if !db.QueryFields || !db.IgnoreRelationshipsWhenMigrating {
+			t.Fatal("missing GORM defaults")
+		}
+		if err := db.Exec("CREATE TABLE sample (id INTEGER PRIMARY KEY)").Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestConfigParseMySQL(t *testing.T) {
 	cfg := (&Config{

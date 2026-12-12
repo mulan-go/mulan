@@ -6,13 +6,13 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-contrib/pprof"
 	"github.com/gin-contrib/requestid"
 	ginzap "github.com/gin-contrib/zap"
 	"github.com/gin-gonic/gin"
-	"github.com/penglongli/gin-metrics/ginmetrics"
 	"go.uber.org/zap"
 
 	"github.com/mulan-go/mulan/app/service"
@@ -45,7 +45,7 @@ type Service struct {
 	readinessHandler gin.HandlerFunc
 	engine           *gin.Engine
 	server           *http.Server
-	isBuild          bool
+	buildOnce        sync.Once
 }
 
 func (s *Service) Shutdown(ctx context.Context) error {
@@ -69,9 +69,7 @@ func (s *Service) Routes() []gin.RouteInfo { return s.engine.Routes() }
 func (s *Service) Engine() *gin.Engine     { return s.engine }
 
 func (s *Service) Serve() error {
-	if !s.isBuild {
-		s.Build()
-	}
+	s.Build()
 	zap.L().Info("HTTP Server Listening on",
 		zap.String("host", s.conf.Host),
 		zap.Int("port", s.conf.Port),
@@ -96,10 +94,24 @@ func (s *Service) SetHealthzHandler(h gin.HandlerFunc) {
 }
 
 func New(conf *Config, info *Info, fn func(gin.IRouter)) *Service {
-	return &Service{conf: conf, info: info, routerFn: fn}
+	return &Service{conf: conf, info: info, routerFn: fn, server: &http.Server{
+		ReadTimeout:       defaultReadTimeout,
+		WriteTimeout:      defaultWriteTimeout,
+		IdleTimeout:       defaultIdleTimeout,
+		ReadHeaderTimeout: defaultReadHeaderTime,
+		MaxHeaderBytes:    defaultMaxHeaderBytes,
+	}}
 }
 
 func (s *Service) Build() *Service {
+	s.buildOnce.Do(s.build)
+	return s
+}
+
+// requestid.New sets a process-wide header name.
+var requestIDMiddleware = requestid.New()
+
+func (s *Service) build() {
 	if s.conf.Debug {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -113,7 +125,7 @@ func (s *Service) Build() *Service {
 		// Recovery
 		ginzap.RecoveryWithZap(ginLog, true),
 		// RequestID
-		requestid.New(),
+		requestIDMiddleware,
 		// Logger
 		defaultLogger(ginLog),
 	)
@@ -137,11 +149,11 @@ func (s *Service) Build() *Service {
 	}
 
 	if s.conf.Metrics {
-		m := ginmetrics.GetMonitor()
-		m.SetMetricPath("/metrics")
-		m.SetExcludePaths(loggerSkipPaths)
-		m.SetSlowTime(10)
-		m.Use(s.engine)
+		if isLoopbackHost(s.conf.Host) {
+			registerMetrics(s.engine)
+		} else {
+			zap.L().Warn("metrics disabled on non-loopback listener")
+		}
 	}
 
 	// Register Router
@@ -155,18 +167,8 @@ func (s *Service) Build() *Service {
 	s.registerDefaultGET("/healthz", s.healthzHandler)
 	s.registerDefaultGET("/ready", s.readinessHandler)
 
-	// 配置 HTTP Server 超时防止慢速连接攻击
-	s.server = &http.Server{
-		Addr:              s.conf.Addr(),
-		Handler:           s.engine,
-		ReadTimeout:       defaultReadTimeout,
-		WriteTimeout:      defaultWriteTimeout,
-		IdleTimeout:       defaultIdleTimeout,
-		ReadHeaderTimeout: defaultReadHeaderTime,
-		MaxHeaderBytes:    defaultMaxHeaderBytes,
-	}
-	s.isBuild = true
-	return s
+	s.server.Addr = s.conf.Addr()
+	s.server.Handler = s.engine
 }
 
 func (s *Service) registerDefaultGET(path string, handler gin.HandlerFunc) {
