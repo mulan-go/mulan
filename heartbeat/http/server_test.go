@@ -445,6 +445,16 @@ func TestHandler_Health(t *testing.T) {
 	}
 }
 
+func TestServerInfoStoreFailure(t *testing.T) {
+	_, s, router := newTestHandler()
+	s.Close()
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/heartbeat/server", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("server info returned %d on unavailable store", rec.Code)
+	}
+}
+
 func TestHandler_RegisterRoutesWithPrefix(t *testing.T) {
 	s := store.NewMemoryStore(core.WithAutoCleanup(false))
 	defer s.Close()

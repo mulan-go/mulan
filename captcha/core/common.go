@@ -51,16 +51,20 @@ func DefaultFontFace(size int) font.Face {
 func DefaultCaptcha() *Captcha {
 	fontSize := 32
 	return &Captcha{
-		bucket:   cmap.New[*Data](),
+		bucket:   cmap.New[Data](),
 		width:    128,
 		height:   52,
 		bg:       color.White,
 		front:    color.Black,
 		fontSize: fontSize,
 		fontFace: DefaultFontFace(fontSize),
-		expire:   300,
-		line:     6,
-		point:    100,
+		Generator: func() (string, string) {
+			code := RandomCode()
+			return code, code
+		},
+		expire: 300,
+		line:   6,
+		point:  100,
 	}
 }
 

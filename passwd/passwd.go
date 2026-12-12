@@ -1,12 +1,15 @@
 package passwd
 
 import (
-	"math/rand"
+	"crypto/rand"
+	"io"
+	"math/bits"
+	"strings"
 
 	"golang.org/x/crypto/bcrypt"
 )
 
-var specialWord = []rune("()`!@#$%^&*_-+=|{}[]:;'<>,.?")
+const specialWord = "()`!@#$%^&*_-+=|{}[]:;'<>,.?"
 
 // Encrypt - Encrypt password to bcrypt hash
 func Encrypt(password string) string {
@@ -46,54 +49,67 @@ const (
 	All   = Word | Special
 )
 
-// Check - Check password strong
+// Check reports the character classes present and a strength capped at High.
 func Check(password string) (Strength, Combination) {
-	var (
-		s Strength    = 0
-		c Combination = 1
-		m             = map[Combination]int{
-			Lowercase: 0, Uppercase: 0, Number: 0, Special: 0,
-		}
-	)
+	var mask Combination
 	for _, p := range password {
 		switch {
 		case p >= '0' && p <= '9':
-			m[Number]++
+			mask |= Number
 		case p >= 'A' && p <= 'Z':
-			m[Uppercase]++
+			mask |= Uppercase
 		case p >= 'a' && p <= 'z':
-			m[Lowercase]++
-		case p >= rune(33) && p <= rune(126):
-			m[Special]++
+			mask |= Lowercase
+		case p >= '!' && p <= '~':
+			mask |= Special
 		}
 	}
-	for k, v := range m {
-		if v > 0 {
-			s++
-			c |= k
-		}
-	}
-	return s, c
+	return min(High, Strength(bits.OnesCount(uint(mask)))), mask
 }
 
+// Generate samples from the allowed classes. Invalid lengths and empty sets return "".
 func Generate(length int, c Combination) string {
-	passwd := make([]rune, 0, length)
-	m := map[Combination]int{Lowercase: 0, Uppercase: 0, Number: 0, Special: 0}
-	for len(passwd) < length {
-		r := Combination(1 << rand.Intn(4))
-		switch true {
-		case c&r == Lowercase && m[Lowercase] < length/4:
-			passwd = append(passwd, rune('a'+rand.Intn(26)))
-		case c&r == Uppercase && m[Uppercase] < length/4:
-			passwd = append(passwd, rune('A'+rand.Intn(26)))
-		case c&r == Number && m[Number] < length/4:
-			passwd = append(passwd, rune('0'+rand.Intn(10)))
-		case c&r == Special && m[Special] < length/4:
-			if len(passwd) == 0 {
+	return generate(rand.Reader, length, c)
+}
+
+func generate(random io.Reader, length int, c Combination) string {
+	if length <= 0 || c&All == 0 {
+		return ""
+	}
+	const lower = "abcdefghijklmnopqrstuvwxyz"
+	const upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	const digits = "0123456789"
+	alphabet := make([]byte, 0, len(lower)+len(upper)+len(digits)+len(specialWord))
+	if c&Lowercase != 0 {
+		alphabet = append(alphabet, lower...)
+	}
+	if c&Uppercase != 0 {
+		alphabet = append(alphabet, upper...)
+	}
+	if c&Number != 0 {
+		alphabet = append(alphabet, digits...)
+	}
+	if c&Special != 0 {
+		alphabet = append(alphabet, specialWord...)
+	}
+
+	// Reject the incomplete final range so each character has equal probability.
+	limit := 256 - 256%len(alphabet)
+	var buf [64]byte
+	var password strings.Builder
+	password.Grow(length)
+	for {
+		if _, err := io.ReadFull(random, buf[:]); err != nil {
+			return ""
+		}
+		for _, v := range buf {
+			if int(v) >= limit {
 				continue
 			}
-			passwd = append(passwd, specialWord[rand.Intn(28)])
+			password.WriteByte(alphabet[int(v)%len(alphabet)])
+			if password.Len() == length {
+				return password.String()
+			}
 		}
 	}
-	return string(passwd)
 }

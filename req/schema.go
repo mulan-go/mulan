@@ -1,5 +1,7 @@
 package req
 
+import "math"
+
 // 分页默认配置
 const (
 	DefaultPage  = 1
@@ -42,6 +44,8 @@ func (p *PaginationReq) normalize(sizeLimit int) {
 	if sizeLimit > 0 && p.Size > sizeLimit {
 		p.Size = sizeLimit
 	}
+	// Keep both the starting offset and the exclusive end representable.
+	p.Page = min(p.Page, math.MaxInt/p.Size)
 }
 
 // FindPage 返回分页的 offset 和 limit

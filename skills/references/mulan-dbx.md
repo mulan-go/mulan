@@ -59,6 +59,8 @@ postgres://user:pass@127.0.0.1:5432/dbname
 sqlite3://:memory:
 ```
 
+私有内存库固定使用一个连接。事务内通过事务对象查询，避免再次从连接池获取同一个连接。需要并发连接时可用 `sqlite://file:demo?mode=memory&cache=shared`。
+
 ### SQLite 文件库
 
 ```text

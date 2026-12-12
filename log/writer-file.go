@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"go.uber.org/zap/zapcore"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -12,15 +13,30 @@ import (
 
 // fileWriterCloser 文件写入器的包装，支持滚动和关闭
 type fileWriterCloser struct {
-	zapcore.WriteSyncer
-	closer io.Closer
+	mu       sync.Mutex
+	writer   io.WriteCloser
+	closeErr error
+}
+
+func (f *fileWriterCloser) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.writer == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return f.writer.Write(p)
 }
 
 func (f *fileWriterCloser) Close() error {
-	if f.closer != nil {
-		return f.closer.Close()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.writer != nil {
+		// lumberjack reopens the file on Write after Close. Detach the
+		// writer so a retained logger cannot reopen the descriptor.
+		f.closeErr = f.writer.Close()
+		f.writer = nil
 	}
-	return nil
+	return f.closeErr
 }
 
 // newFileWriter 创建带滚动功能的文件写入器
@@ -42,9 +58,6 @@ func newFileWriter(opts *FileOptions) (zapcore.WriteSyncer, io.Closer, error) {
 		Compress:   opts.Compress == "gzip", // 是否压缩
 		LocalTime:  true,                    // 使用本地时间
 	}
-	wrapper := &fileWriterCloser{
-		WriteSyncer: zapcore.AddSync(logger),
-		closer:      logger,
-	}
-	return wrapper, wrapper, nil
+	wrapper := &fileWriterCloser{writer: logger}
+	return zapcore.AddSync(wrapper), wrapper, nil
 }

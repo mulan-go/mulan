@@ -218,12 +218,12 @@ sess.Clear() error
 ### 说明
 
 - `Save(...)`：保存当前会话
-- `Clear()`：清空旧会话并生成新 token
+- `Clear()` 会删除旧会话并清空身份信息，新 token 在下一次 `Save()` 成功后生效
 - `Delete(key)`：删除指定扩展字段
 - `SetID / SetAccount / SetRoles`：设置用户身份信息
 - `Token()`：拿当前 token
-- 请求结束后中间件总会把 token 写到 `X-Token`
-- 非 Header-only 模式还会写 Cookie：`{name}`
+- 对有效会话，中间件会在首次写入响应前设置 `X-Token`。请先保存会话，再写入响应
+- 非 Header-only 模式还会写入名为 `{name}` 的 Cookie，登出时将其清除
 
 ---
 
@@ -325,6 +325,8 @@ session.HasRoles(c *gin.Context, roles ...string) bool
 ## 存储实现
 
 ### 1. 内存存储
+
+读取过期会话会删除该记录。每次保存还会清理最多 16 条到期记录，分片存储只清理本次写入的分片。空闲期间没有后台清理任务。默认会话复制角色切片和键值表，表中的嵌套对象仍由调用方负责并发访问。
 
 适合：
 

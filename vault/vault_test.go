@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	vaultapi "github.com/hashicorp/vault/api"
@@ -72,6 +73,46 @@ func TestInjectContextUsesConfiguredMount(t *testing.T) {
 	}
 	if got := viper.GetString("region"); got != "cn-east-1" {
 		t.Fatalf("injected region = %q, want cn-east-1", got)
+	}
+}
+
+func TestConcurrentInjectContext(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	var wg sync.WaitGroup
+	for _, key := range []string{"region", "zone", "cluster"} {
+		v := newTestVault(t, defaultMount, func(*http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{"data":{"data":{"`+key+`":"value"},"metadata":{}}}`), nil
+		})
+		wg.Go(func() {
+			if err := v.InjectContext(t.Context(), "service"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	for _, key := range []string{"region", "zone", "cluster"} {
+		if viper.GetString(key) != "value" {
+			t.Errorf("missing %s", key)
+		}
+	}
+}
+
+func TestInjectContextCanceledBeforeUpdate(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.Set("region", "original")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	v := newTestVault(t, defaultMount, func(*http.Request) (*http.Response, error) {
+		cancel()
+		return jsonResponse(http.StatusOK, `{"data":{"data":{"region":"replacement"},"metadata":{}}}`), nil
+	})
+	if err := v.InjectContext(ctx, "service"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("want cancellation, got %v", err)
+	}
+	if viper.GetString("region") != "original" {
+		t.Fatal("applied canceled update")
 	}
 }
 

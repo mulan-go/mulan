@@ -28,6 +28,7 @@ func getRedisClient() (redis.UniversalClient, bool) {
 	defer cancel()
 
 	if err := client.Ping(ctx).Err(); err != nil {
+		_ = client.Close()
 		return nil, false
 	}
 

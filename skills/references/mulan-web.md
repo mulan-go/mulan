@@ -28,7 +28,7 @@ import "github.com/mulan-go/mulan/web"
 - 自动注册：
   - `/health`
   - `/version`
-- 可选开启 `/metrics`
+- 仅回环监听地址可选开启 `/metrics`
 - 仅回环监听地址可选开启 `/pprof`
 - 自动接入：
   - Recovery
@@ -65,7 +65,7 @@ type Config struct {
 | `Port` | 监听端口 |
 | `Debug` | 是否开启 Gin Debug 模式 |
 | `Pprof` | 是否注册 Pprof；仅 `localhost` 或回环 IP 生效 |
-| `Metrics` | 是否注册 `/metrics`；可在任意监听地址生效 |
+| `Metrics` | 是否注册 `/metrics`，仅在回环监听地址生效 |
 
 ### 配置方法
 
@@ -81,7 +81,7 @@ func (c *Config) WithMetrics(v bool) *Config
 
 ```go
 cfg := &web.Config{
-	Host:   "0.0.0.0",
+	Host:   "127.0.0.1",
 	Port:   8080,
 	Prefix: "/api/v1",
 	Debug:  true,
@@ -89,7 +89,7 @@ cfg := &web.Config{
 	Metrics: true,
 }
 
-addr := cfg.Addr()           // 0.0.0.0:8080
+addr := cfg.Addr()           // 127.0.0.1:8080
 endpoint := cfg.GetEndpoint()
 _ = addr
 _ = endpoint
@@ -171,27 +171,27 @@ func (s *Service) Engine() *gin.Engine
 
 - `GET /version`
 - `GET /health`
+- `GET /healthz`
+- `GET /ready`
 
 ### 可选接口
 
-当 `Metrics = true` 时：
+在 `localhost`、`127.0.0.0/8` 或 `::1` 上启用 `Metrics` 会注册 `GET /metrics`，启用 `Pprof` 会注册 `/pprof`。
 
-- `GET /metrics`
+在非回环地址启用 `Pprof` 或 `Metrics` 时，服务会记录警告并跳过相应路由。
 
-当 `Pprof = true` 且 `Host` 为 `localhost`、`127.0.0.0/8` 或 `::1` 时：
-
-- `/pprof`
-
-非回环地址启用 `Pprof` 时不会注册路由，并记录警告。`Metrics` 不受该限制。
+应用注册的路由优先。根目录的 `GET /*path` 会接管包括健康检查在内的全部默认 GET 路径。若业务路由与内置 pprof 的方法和路径冲突，服务会跳过整组内置 pprof 路由。独立的 `GET /pprof/custom` 可以和内置路由共存。
 
 ### 请求日志默认跳过路径
 
 默认会跳过这些路径的请求日志：
 
 - `/health`
+- `/healthz`
+- `/ready`
 - `/version`
 - `/metrics`
-- `/pprof`
+- `/pprof` 及其子路径
 
 同时会跳过这些方法：
 

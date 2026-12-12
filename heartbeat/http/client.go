@@ -2,6 +2,10 @@ package http
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"net/http"
 	"sync"
 	"time"
 
@@ -47,8 +51,8 @@ type Client struct {
 
 	running   bool
 	runningMu sync.RWMutex
-	stopCh    chan struct{}
-	wg        sync.WaitGroup
+	cancel    context.CancelFunc
+	done      chan struct{}
 
 	// 回调函数
 	onConnected    func(*core.ServerInfo)
@@ -61,6 +65,15 @@ func NewClient(cfg *ClientConfig) *Client {
 	if cfg == nil {
 		cfg = DefaultClientConfig()
 	}
+	opts := *cfg
+	opts.Metadata = maps.Clone(cfg.Metadata)
+	cfg = &opts
+	if cfg.HeartbeatPeriod <= 0 {
+		cfg.HeartbeatPeriod = DefaultClientConfig().HeartbeatPeriod
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = DefaultClientConfig().Timeout
+	}
 	if cfg.ClientID == "" {
 		cfg.ClientID = uuid.New().String()
 	}
@@ -68,7 +81,6 @@ func NewClient(cfg *ClientConfig) *Client {
 		cfg:      cfg,
 		clientID: cfg.ClientID,
 		log:      zap.L().Named("heartbeat-client"),
-		stopCh:   make(chan struct{}),
 		resty: resty.New().
 			SetBaseURL(cfg.ServerURL).
 			SetTimeout(cfg.Timeout).
@@ -93,10 +105,56 @@ func (c *Client) OnDisconnected(fn func(error)) *Client { c.onDisconnected = fn;
 func (c *Client) OnHeartbeat(fn func(*core.HeartbeatRsp)) *Client { c.onHeartbeat = fn; return c }
 
 // ClientID 获取客户端 ID
-func (c *Client) ClientID() string { return c.clientID }
+func (c *Client) ClientID() string {
+	c.runningMu.RLock()
+	defer c.runningMu.RUnlock()
+	return c.clientID
+}
 
 // ServerInfo 获取服务端信息
-func (c *Client) ServerInfo() *core.ServerInfo { return c.serverInfo }
+func (c *Client) ServerInfo() *core.ServerInfo {
+	c.runningMu.RLock()
+	defer c.runningMu.RUnlock()
+	if c.serverInfo == nil {
+		return nil
+	}
+	info := *c.serverInfo
+	info.Metadata = maps.Clone(info.Metadata)
+	return &info
+}
+
+// post 兼容 Mulan 统一响应和直接返回业务对象的旧服务。
+func (c *Client) post(ctx context.Context, path string, req, dst any) error {
+	resp, err := c.resty.R().SetContext(ctx).SetBody(req).Post("/heartbeat/" + path)
+	if err != nil {
+		return err
+	}
+	if !resp.IsStatusSuccess() {
+		return &ClientError{StatusCode: resp.StatusCode(), Message: resp.String()}
+	}
+	body := resp.Bytes()
+	if dst == nil && len(body) == 0 {
+		return nil
+	}
+	var envelope struct {
+		Code int             `json:"code"`
+		Msg  string          `json:"msg"`
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return err
+	}
+	if envelope.Code != 0 {
+		return &ClientError{StatusCode: resp.StatusCode(), Message: envelope.Msg}
+	}
+	if dst == nil {
+		return nil
+	}
+	if envelope.Data != nil {
+		body = envelope.Data
+	}
+	return json.Unmarshal(body, dst)
+}
 
 // Register 注册到服务端
 func (c *Client) Register(ctx context.Context) error {
@@ -108,32 +166,22 @@ func (c *Client) Register(ctx context.Context) error {
 		Metadata: c.cfg.Metadata,
 	}
 	var rsp core.RegisterRsp
-	resp, err := c.resty.R().
-		SetContext(ctx).
-		SetBody(req).
-		SetResult(&rsp).
-		Post("/heartbeat/register")
-	if err != nil {
-		c.log.Error("Failed to register",
-			zap.Error(err),
-		)
+	if err := c.post(ctx, "register", req, &rsp); err != nil {
 		return err
 	}
-	if resp.IsStatusFailure() {
-		c.log.Error("Failed to register",
-			zap.Int("status", resp.StatusCode()),
-			zap.String("body", resp.String()),
-		)
-		return &ClientError{StatusCode: resp.StatusCode(), Message: resp.String()}
+	if rsp.ClientID == "" || rsp.Server == nil {
+		return errors.New("heartbeat: incomplete registration response")
 	}
+	c.runningMu.Lock()
 	c.clientID = rsp.ClientID
 	c.serverInfo = rsp.Server
+	c.runningMu.Unlock()
 	c.log.Info("Registered to server",
-		zap.String("client_id", c.clientID),
-		zap.String("server_id", c.serverInfo.ID),
+		zap.String("client_id", rsp.ClientID),
+		zap.String("server_id", rsp.Server.ID),
 	)
 	if c.onConnected != nil {
-		c.onConnected(c.serverInfo)
+		c.onConnected(c.ServerInfo())
 	}
 	return nil
 }
@@ -141,27 +189,15 @@ func (c *Client) Register(ctx context.Context) error {
 // Heartbeat 发送心跳
 func (c *Client) Heartbeat(ctx context.Context, metadata map[string]string) (*core.HeartbeatRsp, error) {
 	req := &core.HeartbeatReq{
-		ID:       c.clientID,
+		ID:       c.ClientID(),
 		Metadata: metadata,
 	}
 	var rsp core.HeartbeatRsp
-	resp, err := c.resty.R().
-		SetContext(ctx).
-		SetBody(req).
-		SetResult(&rsp).
-		Post("/heartbeat/heartbeat")
-	if err != nil {
-		c.log.Error("Failed to heartbeat",
-			zap.Error(err),
-		)
+	if err := c.post(ctx, "heartbeat", req, &rsp); err != nil {
 		return nil, err
 	}
-	if resp.IsStatusFailure() {
-		c.log.Error("Failed to heartbeat",
-			zap.Int("status", resp.StatusCode()),
-			zap.String("body", resp.String()),
-		)
-		return nil, &ClientError{StatusCode: resp.StatusCode(), Message: resp.String()}
+	if !rsp.OK {
+		return nil, errors.New("heartbeat: unsuccessful heartbeat response")
 	}
 	if c.onHeartbeat != nil {
 		c.onHeartbeat(&rsp)
@@ -171,73 +207,68 @@ func (c *Client) Heartbeat(ctx context.Context, metadata map[string]string) (*co
 
 // Unregister 注销
 func (c *Client) Unregister(ctx context.Context) error {
-	req := &core.UnregisterReq{ID: c.clientID}
-	resp, err := c.resty.R().
-		SetContext(ctx).
-		SetBody(req).
-		Post("/heartbeat/unregister")
-	if err != nil {
-		c.log.Error("Failed to unregister",
-			zap.Error(err),
-		)
-		return err
-	}
-	if resp.IsStatusFailure() {
-		c.log.Error("Failed to unregister",
-			zap.Int("status", resp.StatusCode()), zap.String("body", resp.String()),
-		)
-		return &ClientError{StatusCode: resp.StatusCode(), Message: resp.String()}
-	}
-	c.log.Info("Unregistered from server", zap.String("client_id", c.clientID))
-	return nil
+	return c.post(ctx, "unregister", &core.UnregisterReq{ID: c.ClientID()}, nil)
 }
 
-// Start 启动心跳循环
+// Start 启动心跳循环。每次启动独立管理取消和完成通知。
 func (c *Client) Start(ctx context.Context) error {
 	c.runningMu.Lock()
-	if c.running {
+	if c.done != nil {
 		c.runningMu.Unlock()
 		return nil
 	}
-	c.running = true
-	c.stopCh = make(chan struct{})
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	c.cancel, c.done, c.running = cancel, done, true
 	c.runningMu.Unlock()
-	// 自动注册
-	if c.cfg.AutoRegister {
-		if err := c.Register(ctx); err != nil {
-			c.runningMu.Lock()
+
+	finish := func() {
+		cancel()
+		c.runningMu.Lock()
+		if c.done == done {
 			c.running = false
-			c.runningMu.Unlock()
+			if c.cancel != nil {
+				c.done, c.cancel = nil, nil
+			}
+		}
+		close(done)
+		c.runningMu.Unlock()
+	}
+	if c.cfg.AutoRegister {
+		if err := c.Register(runCtx); err != nil {
+			finish()
 			return err
 		}
 	}
-	c.wg.Add(1)
-	go c.heartbeatLoop()
-	c.log.Info("Heartbeat client started",
-		zap.String("client_id", c.clientID),
-		zap.Duration("period", c.cfg.HeartbeatPeriod),
-	)
+	go func() {
+		defer finish()
+		c.heartbeatLoop(runCtx)
+	}()
 	return nil
 }
 
-// heartbeatLoop 心跳循环
-func (c *Client) heartbeatLoop() {
-	defer c.wg.Done()
+func (c *Client) heartbeatLoop(ctx context.Context) {
 	ticker := time.NewTicker(c.cfg.HeartbeatPeriod)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), c.cfg.Timeout)
-			_, err := c.Heartbeat(ctx, nil)
+			reqCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+			_, err := c.Heartbeat(reqCtx, nil)
+			// Expiry or a server restart can remove our registration. Recover
+			// only in automatic mode, using the same request deadline.
+			var clientErr *ClientError
+			if c.cfg.AutoRegister && errors.As(err, &clientErr) && clientErr.StatusCode == http.StatusNotFound {
+				err = c.Register(reqCtx)
+			}
 			cancel()
-			if err != nil {
+			if err != nil && ctx.Err() == nil {
 				c.log.Warn("Heartbeat failed", zap.Error(err))
 				if c.onDisconnected != nil {
 					c.onDisconnected(err)
 				}
 			}
-		case <-c.stopCh:
+		case <-ctx.Done():
 			return
 		}
 	}
@@ -246,22 +277,26 @@ func (c *Client) heartbeatLoop() {
 // Stop 停止心跳循环
 func (c *Client) Stop(ctx context.Context) error {
 	c.runningMu.Lock()
-	if !c.running {
+	if c.cancel == nil {
 		c.runningMu.Unlock()
 		return nil
 	}
-	c.running = false
-	close(c.stopCh)
+	done := c.done
+	c.cancel()
+	c.cancel = nil
 	c.runningMu.Unlock()
-	c.wg.Wait()
-	// 注销
-	if err := c.Unregister(ctx); err != nil {
-		c.log.Warn("Failed to unregister",
-			zap.Error(err),
-		)
+	defer func() {
+		c.runningMu.Lock()
+		c.done = nil
+		c.running = false
+		c.runningMu.Unlock()
+	}()
+	select {
+	case <-done:
+		return c.Unregister(ctx)
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	c.log.Info("Heartbeat client stopped", zap.String("client_id", c.clientID))
-	return nil
 }
 
 // IsRunning 检查是否运行中
@@ -273,6 +308,7 @@ func (c *Client) IsRunning() bool {
 
 // Close 关闭客户端
 func (c *Client) Close() error {
+	defer c.resty.Client().CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return c.Stop(ctx)

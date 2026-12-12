@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"maps"
 	"slices"
 	"sync"
 )
@@ -85,6 +86,20 @@ type DefaultData struct {
 }
 
 var _ Data = (*DefaultData)(nil)
+
+// snapshot 在同一把读锁下复制可变字段，存储层不持有请求中的切片或映射。
+func (d *DefaultData) snapshot() *DefaultData {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.snapshotLocked()
+}
+
+func (d *DefaultData) snapshotLocked() *DefaultData {
+	return &DefaultData{
+		Token_: d.Token_, Account_: d.Account_, ID_: d.ID_, State_: d.State_,
+		Roles_: slices.Clone(d.Roles_), Items_: maps.Clone(d.Items_),
+	}
+}
 
 func New() string {
 	k := make([]byte, 20)
@@ -176,7 +191,7 @@ func (d *DefaultData) SetState(v uint16) Data {
 func (d *DefaultData) SetRoles(v []string) Data {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.Roles_ = DataStringSlice(v)
+	d.Roles_ = slices.Clone(v)
 	return d
 }
 
@@ -204,7 +219,7 @@ func (d *DefaultData) Set(key string, val any) Data {
 		}
 	case "roles":
 		if v, ok := val.([]string); ok {
-			d.Roles_ = DataStringSlice(v)
+			d.Roles_ = slices.Clone(v)
 		}
 	default:
 		if d.Items_ == nil {

@@ -58,7 +58,10 @@ type Config struct {
 
 ```go
 rdb.New(cfg *Config) (*redis.Client, error)
+rdb.NewContext(ctx context.Context, cfg *Config) (*redis.Client, error)
 ```
+
+`NewContext` 使用传入的上下文完成连接检查。后续命令各自使用调用时传入的上下文。需要限制阻塞读取的等待时间时，使用带截止时间的上下文。端口必须在 1 到 65535 之间，数据库编号不能为负数。
 
 说明：
 

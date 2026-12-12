@@ -317,6 +317,8 @@ c.JSON(200, rsp.S(rsp.IDRsp[uint64]{ID: 1001}))
 
 `mulan-rsp` 内部使用 `AppError` 管理错误码，并维护一个全局错误表。
 
+运行期可能注册新错误码时，使用 `err, ok := rsp.Lookup(code)` 读取单项，或直接将 `rsp.Errors` 编码成 JSON。直接索引和遍历原始 map 只适合注册完成后且没有并发写入的场景。已注册的错误按只读对象使用，追加提示可调用 `WithMsg`。
+
 可用方式：
 
 ```go

@@ -1,75 +1,58 @@
 package mulan
 
 import (
-	"bytes"
 	"fmt"
-	"os"
 	"runtime/debug"
 
 	"github.com/spf13/cobra"
 )
 
+func (m Meta) withBuildInfo() Meta {
+	if m.Commit != "" && m.BuildAt != "" {
+		return m
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range bi.Settings {
+			if setting.Key == "vcs.revision" && m.Commit == "" {
+				m.Commit = setting.Value
+			}
+			if setting.Key == "vcs.time" && m.BuildAt == "" {
+				m.BuildAt = setting.Value
+			}
+		}
+	}
+	return m
+}
+
 func versionCmd(app *App) *cobra.Command {
 	return &cobra.Command{
 		Use:     "version",
 		Aliases: []string{"v"},
-		Short:   "Show Version",
-		Run: func(cmd *cobra.Command, args []string) {
-			if app.Commit == "" || app.BuildAt == "" {
-				bi, ok := debug.ReadBuildInfo()
-				if ok {
-					for _, setting := range bi.Settings {
-						if setting.Key == "vcs.revision" && app.Commit == "" {
-							app.Commit = setting.Value
-						}
-						if setting.Key == "vcs.time" && app.BuildAt == "" {
-							app.BuildAt = setting.Value
-						}
+		Short:   "Show version",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			meta := app.Meta.withBuildInfo()
+			out := cmd.OutOrStdout()
+			for _, line := range []string{meta.Name, meta.CNName, meta.ID, meta.Version, meta.Commit, meta.BuildAt, meta.Description} {
+				if line != "" {
+					if _, err := fmt.Fprintln(out, line); err != nil {
+						return err
 					}
 				}
 			}
-			buf := bytes.NewBuffer(nil)
-			buf.WriteString(app.Name)
-			buf.WriteByte('\n')
-			if app.CNName != "" {
-				buf.WriteString(app.CNName)
-				buf.WriteByte('\n')
-			}
-			if app.ID != "" {
-				buf.WriteString(app.ID)
-				buf.WriteByte('\n')
-			}
-			if app.Version != "" {
-				buf.WriteString(app.Version)
-				buf.WriteByte('\n')
-			}
-			if app.Commit != "" {
-				buf.WriteString(app.Commit)
-				buf.WriteByte('\n')
-			}
-			if app.BuildAt != "" {
-				buf.WriteString(app.BuildAt)
-				buf.WriteByte('\n')
-			}
-			if app.Description != "" {
-				buf.WriteString(app.Description)
-				buf.WriteByte('\n')
-			}
-			fmt.Fprintln(os.Stdout, buf.String())
+			return nil
 		},
 	}
 }
 
+// SetVersionCmd replaces the version command. Pass nil to restore the default.
 func (app *App) SetVersionCmd(cmd *cobra.Command) *App {
-	app.rootCmd.RemoveCommand(app.versionCmd)
-	app.versionCmd = cmd
-	app.internalCmd()
-	return app
-}
-
-func (app *App) internalCmd() {
-	if app.versionCmd == nil {
-		app.versionCmd = versionCmd(app)
+	if app.cli.version != nil {
+		app.cli.root.RemoveCommand(app.cli.version)
 	}
-	app.rootCmd.AddCommand(app.versionCmd)
+	if cmd == nil {
+		cmd = versionCmd(app)
+	}
+	app.cli.version = cmd
+	app.cli.root.AddCommand(cmd)
+	return app
 }

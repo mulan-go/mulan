@@ -5,8 +5,18 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestDigitsOnly(t *testing.T) {
+	for _, mask := range []LetterType{LetterDigits, 0} {
+		_, result, _ := NewRandom(6, mask).Create()
+		if len(result) != 6 || strings.Trim(result, "0123456789") != "" {
+			t.Fatalf("unexpected digits: %q", result)
+		}
+	}
+}
 
 func TestRandomDraw(t *testing.T) {
 	c := NewRandom(4, LetterDigits|LetterLower|LetterUpper)

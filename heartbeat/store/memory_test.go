@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +12,46 @@ import (
 
 func newTestStore() *MemoryStore {
 	return NewMemoryStore(core.WithAutoCleanup(false))
+}
+
+func TestMemoryStoreSnapshots(t *testing.T) {
+	s := newTestStore()
+	defer s.Close()
+	ctx := t.Context()
+	client := &core.ClientInfo{ID: "agent", Metadata: map[string]string{"zone": "east"}}
+	if err := s.Register(ctx, client); err != nil {
+		t.Fatal(err)
+	}
+	client.Metadata["zone"] = "west"
+	if err := s.Heartbeat(ctx, client.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Get(ctx, client.ID)
+	if err != nil || before.Metadata["zone"] != "east" {
+		t.Fatalf("stored client = %+v, %v", before, err)
+	}
+	var wg sync.WaitGroup
+	for _, key := range []string{"cpu", "memory", "disk"} {
+		wg.Go(func() {
+			if err := s.Heartbeat(ctx, client.ID, map[string]string{key: "ok"}); err != nil {
+				t.Error(err)
+			}
+			_, _ = s.ListOnline(ctx)
+		})
+	}
+	wg.Wait()
+	if len(before.Metadata) != 1 {
+		t.Fatal("heartbeat modified a previously returned snapshot")
+	}
+	all, err := s.List(ctx)
+	if err != nil || len(all) != 1 || len(all[0].Metadata) != 4 {
+		t.Fatalf("lost updates: %+v, %v", all, err)
+	}
+	all[0].Metadata["zone"] = "changed"
+	online, err := s.ListOnline(ctx)
+	if err != nil || len(online) != 1 || online[0].Metadata["zone"] != "east" {
+		t.Fatalf("list modified stored metadata: %+v, %v", online, err)
+	}
 }
 
 func TestMemoryStore_Register(t *testing.T) {

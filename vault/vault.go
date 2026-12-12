@@ -18,11 +18,13 @@ import (
 const (
 	tokenRenewIncrement = 24 * time.Hour
 	tokenRetryInterval  = 5 * time.Second
+	minRetryInterval    = 250 * time.Millisecond
 )
 
 var (
 	vaultStd   *Vault
 	vaultStdMu sync.RWMutex
+	injectMu   sync.Mutex
 
 	ErrInvalidConfig  = errors.New("invalid vault config")
 	ErrNotInitClient  = errors.New("vault client is not initialized")
@@ -123,6 +125,13 @@ func (v *Vault) InjectContext(
 	if err != nil {
 		return err
 	}
+	// All instances write to the same global Viper map. Serialize each
+	// complete update, leaving the preceding network requests concurrent.
+	injectMu.Lock()
+	defer injectMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for key, value := range data {
 		viper.Set(key, value)
 	}
@@ -130,21 +139,23 @@ func (v *Vault) InjectContext(
 }
 
 func (v *Vault) Login(ctx context.Context) error {
-	client, err := v.Client()
-	if err != nil {
+	if _, err := v.Client(); err != nil {
 		return err
-	}
-
-	auth, err := approle.NewAppRoleAuth(v.roleID, v.secretID)
-	if err != nil {
-		return fmt.Errorf("create AppRole auth: %w", err)
 	}
 	if err := v.lockToken(ctx); err != nil {
 		return err
 	}
 	defer v.unlockToken()
+	return v.loginLocked(ctx)
+}
+
+func (v *Vault) loginLocked(ctx context.Context) error {
+	auth, err := approle.NewAppRoleAuth(v.roleID, v.secretID)
+	if err != nil {
+		return fmt.Errorf("create AppRole auth: %w", err)
+	}
 	startedAt := time.Now()
-	authInfo, err := client.Auth().Login(ctx, auth)
+	authInfo, err := v.client.Auth().Login(ctx, auth)
 	if err != nil {
 		return fmt.Errorf("AppRole login: %w", err)
 	}
@@ -155,7 +166,7 @@ func (v *Vault) Login(ctx context.Context) error {
 	if token == "" {
 		return errors.New("AppRole login returned an empty token")
 	}
-	client.SetToken(token)
+	v.client.SetToken(token)
 	v.recordTokenLease(authInfo.Auth, startedAt)
 	return nil
 }
@@ -170,8 +181,16 @@ func (v *Vault) KeepAlive(ctx context.Context) {
 	go v.keepTokenAlive(ctx)
 }
 
-func (v *Vault) reLogin(ctx context.Context) error {
-	if err := v.Login(ctx); err != nil {
+func (v *Vault) reLogin(ctx context.Context, lease *tokenLease) error {
+	if err := v.lockToken(ctx); err != nil {
+		return err
+	}
+	defer v.unlockToken()
+	// An explicit Login or a second keepalive loop may already have replaced it.
+	if v.lease != lease {
+		return nil
+	}
+	if err := v.loginLocked(ctx); err != nil {
 		return err
 	}
 	zap.L().Info("vault token re-acquired via AppRole login")
@@ -193,9 +212,11 @@ func (v *Vault) keepTokenAlive(ctx context.Context) {
 		var renewalDue <-chan time.Time
 		if retry && lease == failedLease {
 			delay := tokenRetryInterval
-			if lease != nil && lease.renewable {
+			if lease != nil {
+				// Retry short-lived leases before expiry, even if only login
+				// is allowed. Avoid halving the interval down to nanoseconds.
 				if remaining := time.Until(lease.expiresAt); remaining > 0 {
-					delay = min(delay, max(remaining/2, time.Nanosecond))
+					delay = min(delay, max(remaining/2, minRetryInterval))
 				}
 			}
 			timer = time.NewTimer(delay)
@@ -236,7 +257,7 @@ func (v *Vault) keepTokenAlive(ctx context.Context) {
 				zap.L().Warn("vault token renew failed, attempting re-login", zap.Error(err))
 			}
 		}
-		if err := v.reLogin(ctx); err == nil {
+		if err := v.reLogin(ctx, lease); err == nil {
 			retry = false
 			continue
 		} else if ctx.Err() != nil {
@@ -256,6 +277,16 @@ func (v *Vault) renewToken(ctx context.Context, lease *tokenLease) error {
 	defer v.unlockToken()
 	if v.lease != lease {
 		return nil
+	}
+	if lease != nil && !lease.expiresAt.IsZero() {
+		// Reserve time for a fallback login if renewal stalls.
+		remaining := time.Until(lease.expiresAt)
+		if remaining <= 0 {
+			return context.DeadlineExceeded
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, remaining/2)
+		defer cancel()
 	}
 	startedAt := time.Now()
 	secret, err := v.client.Auth().Token().RenewSelfWithContext(ctx, int(tokenRenewIncrement/time.Second))

@@ -2,9 +2,11 @@ package web_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -13,6 +15,98 @@ import (
 
 	"github.com/mulan-go/mulan/web"
 )
+
+func BenchmarkBuildWithRoutes(b *testing.B) {
+	paths := make([]string, 500)
+	for i := range paths {
+		paths[i] = fmt.Sprintf("/resources/%d", i)
+	}
+	router := func(r gin.IRouter) {
+		for _, path := range paths {
+			r.GET(path, web.DefaultHealthHandler)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		web.New(&web.Config{Prefix: "/v1"}, nil, router).Build()
+	}
+}
+
+func TestApplicationCatchAllTakesPrecedence(t *testing.T) {
+	s := web.New(&web.Config{Host: "127.0.0.1", Metrics: true, Pprof: true}, nil, func(router gin.IRouter) {
+		router.GET("/*path", func(c *gin.Context) { c.String(http.StatusOK, "application") })
+	}).Build()
+	for _, path := range []string{"/version", "/health", "/healthz", "/ready", "/other", "/metrics", "/pprof/"} {
+		rec := httptest.NewRecorder()
+		s.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != "application" {
+			t.Fatalf("%s: %d %q", path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestApplicationDiagnosticRoutesTakePrecedence(t *testing.T) {
+	s := web.New(&web.Config{Host: "127.0.0.1", Metrics: true, Pprof: true}, nil, func(router gin.IRouter) {
+		router.GET("/metrics", func(c *gin.Context) { c.String(http.StatusOK, "application") })
+		router.GET("/pprof/*path", func(c *gin.Context) { c.String(http.StatusOK, "application") })
+		router.POST("/health", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	}).Build()
+	for _, path := range []string{"/metrics", "/pprof/heap"} {
+		rec := httptest.NewRecorder()
+		s.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != "application" {
+			t.Fatalf("%s: %d %q", path, rec.Code, rec.Body.String())
+		}
+	}
+	rec := httptest.NewRecorder()
+	s.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatal("POST route masked default GET /health")
+	}
+}
+
+func TestPprofCoexistsWithUnrelatedRoutes(t *testing.T) {
+	s := web.New(&web.Config{Host: "127.0.0.1", Pprof: true}, nil, func(router gin.IRouter) {
+		router.GET("/pprof/custom", web.DefaultHealthHandler)
+		router.POST("/pprof/heap", web.DefaultHealthHandler)
+	}).Build()
+	for _, path := range []string{"/pprof/custom", "/pprof/", "/pprof/heap", "/pprof/symbol"} {
+		rec := httptest.NewRecorder()
+		s.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s returned %d", path, rec.Code)
+		}
+	}
+}
+
+func TestPprofRespectsExactApplicationRoute(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		s := web.New(&web.Config{Host: "127.0.0.1", Pprof: true}, nil, func(router gin.IRouter) {
+			router.Handle(method, "/pprof/symbol", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+		}).Build()
+		rec := httptest.NewRecorder()
+		s.Engine().ServeHTTP(rec, httptest.NewRequest(method, "/pprof/symbol", nil))
+		if rec.Code != http.StatusNoContent {
+			t.Errorf("%s /pprof/symbol returned %d", method, rec.Code)
+		}
+	}
+}
+
+func TestRecoveredRequestMetrics(t *testing.T) {
+	s := web.New(&web.Config{Host: "127.0.0.1", Metrics: true}, nil, func(router gin.IRouter) {
+		router.GET("/failure/:id", func(*gin.Context) { panic("expected failure") })
+	}).Build()
+	rec := httptest.NewRecorder()
+	s.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/failure/42", nil))
+	if rec.Code != http.StatusInternalServerError || rec.Header().Get("X-Request-ID") == "" {
+		t.Fatalf("recovery: %d %v", rec.Code, rec.Header())
+	}
+	rec = httptest.NewRecorder()
+	s.Engine().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(rec.Body.String(), `gin_uri_request_total{code="500",method="GET",uri="/failure/:id"}`) {
+		t.Error("missing recovered request metric for route and status")
+	}
+}
 
 func TestNew(t *testing.T) {
 	logger, err := zap.NewDevelopment(zap.AddCaller())
@@ -46,21 +140,67 @@ func TestNew(t *testing.T) {
 	}
 }
 
-func TestMetricsCanBeExposedOnPublicListener(t *testing.T) {
-	service := web.New(&web.Config{
-		Host: "0.0.0.0", Port: 8080, Pprof: true, Metrics: true,
-	}, &web.Info{Name: "test"}, nil).Build()
-	metricsExposed := false
-	for _, route := range service.Routes() {
-		if strings.HasPrefix(route.Path, "/pprof") {
-			t.Fatalf("pprof route exposed on public listener: %s", route.Path)
+func TestDiagnosticRoutesRequireLoopback(t *testing.T) {
+	for _, tt := range []struct {
+		host    string
+		enabled bool
+	}{
+		{"0.0.0.0", false}, {"::", false}, {"", false}, {"127.0.0.1", true}, {"::1", true},
+	} {
+		s := web.New(&web.Config{Host: tt.host, Pprof: true, Metrics: true}, nil, nil).Build()
+		var metrics, pprof bool
+		for _, route := range s.Routes() {
+			metrics = metrics || route.Path == "/metrics"
+			pprof = pprof || strings.HasPrefix(route.Path, "/pprof/")
 		}
-		if route.Path == "/metrics" {
-			metricsExposed = true
+		if metrics != tt.enabled || pprof != tt.enabled {
+			t.Errorf("%q: metrics=%v pprof=%v", tt.host, metrics, pprof)
 		}
 	}
-	if !metricsExposed {
-		t.Fatal("metrics route is not exposed on public listener")
+}
+
+func TestMultipleMetricsRouters(t *testing.T) {
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Go(func() {
+			s := web.New(&web.Config{Host: "127.0.0.1", Metrics: true}, nil, func(r gin.IRouter) {
+				r.GET("/business", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+			}).Build()
+			s.Engine().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/business", nil))
+			rec := httptest.NewRecorder()
+			s.Engine().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "gin_request_total") {
+				t.Errorf("metrics response %d", rec.Code)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestServiceLifecycle(t *testing.T) {
+	cfg := &web.Config{Host: "::1", Port: 1234}
+	if cfg.GetEndpoint() != "[::1]:1234" {
+		t.Fatal(cfg.GetEndpoint())
+	}
+	cfg.Host, cfg.Port = "[::1]", 4321
+	if cfg.GetEndpoint() != "[::1]:4321" {
+		t.Fatal(cfg.GetEndpoint())
+	}
+	s := web.New(cfg, nil, nil)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r := s.Build().Engine()
+	if r != s.Build().Engine() {
+		t.Fatal("repeated Build replaced router")
+	}
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest("GET", "/version", nil))
+	if rec.Code != 200 {
+		t.Fatal(rec.Code)
 	}
 }
 
@@ -158,7 +298,7 @@ func TestDefaultLoggerSkipsDiagnosticAndNotFoundRequests(t *testing.T) {
 	defer undo()
 
 	service := web.New(&web.Config{Prefix: "/"}, &web.Info{Name: "test"}, func(router gin.IRouter) {
-		router.GET("/business", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+		router.GET("/business/version", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	}).Build()
 	for _, path := range []string{"/healthz", "/ready", "/missing"} {
 		response := httptest.NewRecorder()
@@ -169,7 +309,7 @@ func TestDefaultLoggerSkipsDiagnosticAndNotFoundRequests(t *testing.T) {
 	}
 
 	response := httptest.NewRecorder()
-	service.Engine().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/business", nil))
+	service.Engine().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/business/version", nil))
 	if observed.Len() != 1 {
 		t.Fatalf("business log count = %d", observed.Len())
 	}

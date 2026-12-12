@@ -5,14 +5,14 @@
 [![License](https://img.shields.io/github/license/mulan-go/mulan.svg)](https://github.com/mulan-go/mulan/blob/main/LICENSE)
 
 Mulan 是一个面向 Go 应用的轻量级启动框架。  
-它把 **命令行入口、配置加载、环境变量注入、日志初始化、服务生命周期管理** 这些常见能力收拢到一起，适合拿来做服务程序的统一启动层。
+它把 **命令行入口、配置加载、环境变量注入、日志接入、服务生命周期管理** 这些常见能力收拢到一起，适合拿来做服务程序的统一启动层。
 
 ## 特性
 
 - 基于 `cobra` 的命令行入口
 - 基于 `viper` 的配置加载
 - 自动读取环境变量
-- 默认加载 `.env`
+- `New` 自动加载 `.env`，`NewWithOptions` 支持独立实例
 - 内置 `version` 命令
 - 统一管理多个服务的 `Serve / Shutdown / Close`
 - 默认接入 `zap` 日志
@@ -24,46 +24,40 @@ Mulan 是一个面向 Go 应用的轻量级启动框架。
 go get github.com/mulan-go/mulan/app
 ```
 
-## 适用场景
+## 选择启动方式
 
-你可以用它来做：
+| 入口 | 配置与初始化 | 服务退出条件 |
+| --- | --- | --- |
+| `app.Execute(ctx)` | 根命令解析参数、加载配置并执行 `SetPreInit` | 默认托管服务，直到服务报错、上下文取消、收到退出信号或调用方停止应用 |
+| `app.Execute(ctx, action)` | 根命令完成相同的初始化 | 由 `action` 决定启动哪些服务以及何时返回 |
+| `app.ServeContext(ctx)` | 直接启动已注册的服务，跳过 CLI 和配置加载 | 所有 `Serve` 返回、服务报错、上下文取消或调用方停止应用 |
+| `app.Serve()` | 等同于 `app.ServeContext(context.Background())` | 适合由外部管理退出的服务 |
 
-- HTTP 服务启动器
-- 多服务组合启动
-- 带配置文件和环境变量的应用入口
-- 需要优雅关闭的服务程序
-- 统一 CLI 风格的微服务项目
+仅默认的根命令处理系统信号。内置 `version`、帮助和自定义子命令都可以独立运行，即使配置文件损坏也能查看版本。通过 `RootCmd()` 注册的 Cobra 预执行钩子在加载配置前运行，需要读取配置的初始化逻辑请放在 `SetPreInit`。
 
-## 核心概念
+### 构造应用
 
-### 1. Meta
+`mulan.New(meta, cfg)` 适合单应用进程。它尝试加载当前目录的 `.env`，沿用创建时的 `zap.L()` 和全局 Viper，兼容在创建应用之后、执行根命令之前调用 `vault.Inject` 的用法。多个 `New` 实例共享配置，调用方需要协调对全局 Viper 的读写。
 
-`Meta` 用来描述应用自身信息：
+在测试、嵌入式程序或多实例进程中，使用 `NewWithOptions`。传入 `mulan.Options{}` 时，每个应用使用独立的 Viper、静默日志和 10 秒的优雅关闭期限。它跳过 `.env` 加载，仍按应用名读取已有的进程环境变量。
 
-- `ID`：应用唯一标识
-- `Name`：应用名
-- `CNName`：中文名
-- `Description`：描述
-- `Version`：版本号
-- `Commit`：提交号
-- `BuildAt`：构建时间
+```go
+source := viper.New()
+source.SetDefault("web.port", 8080)
+app := mulan.NewWithOptions(meta, cfg, mulan.Options{
+    Viper:           source,
+    Logger:          logger,
+    ShutdownTimeout: 15 * time.Second,
+})
+```
 
-这些信息会被内置的 `version` 命令使用。
+每个实例应使用各自的配置对象、Viper、命令和 FlagSet。显式提供的 Viper 由应用直接使用，`app.UnmarshalConfig(&other)` 也从同一来源解码。独立实例需要远程配置时，在启动前调用该实例的 `source.Set` 写入配置。
 
-### 2. App
+两个构造函数都保留已有的全局 Zap 日志。若进程未安装日志，Zap 默认保持静默。可以用 `app.SetLogger(logger)` 设置本应用的日志。调用方负责同步和关闭自己创建的日志资源。
 
-`App` 是框架的入口对象，负责：
+### 服务接口
 
-- 管理根命令
-- 加载配置
-- 绑定环境变量
-- 注册服务
-- 执行启动逻辑
-- 处理优雅退出
-
-### 3. Servicer
-
-接入 `App` 的服务都需要实现下面接口：
+`app/service` 只依赖标准库。HTTP 服务、任务消费者和其他组件都可以实现同一接口。
 
 ```go
 type Servicer interface {
@@ -73,90 +67,57 @@ type Servicer interface {
 }
 ```
 
-- `Serve()`：启动服务
-- `Shutdown(ctx)`：优雅关闭
-- `Close()`：立即关闭
-
 ## 快速开始
 
-下面是一个最小可运行示例。
+下面的服务使用标准库 `net/http`，默认监听 `127.0.0.1:8080`。在 `SetPreInit` 中创建服务器，可以使用配置文件或环境变量指定的端口。需要使用 Gin 时，可参考[组合 app 与 web 的示例](../README.md#快速开始)。
 
 ```go
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/mulan-go/mulan/app"
 )
 
-type Config struct {
-	Web WebConfig `json:"web" yaml:"web"`
+type webService struct {
+	*http.Server
 }
 
-type WebConfig struct {
-	Port int `json:"port" yaml:"port"`
-}
-
-type WebService struct {
-	engine *gin.Engine
-	server *http.Server
-	cfg    *WebConfig
-}
-
-func NewWebService(cfg *WebConfig) *WebService {
-	engine := gin.Default()
-	engine.GET("/", func(c *gin.Context) {
-		c.String(200, "Hello, Mulan!")
-	})
-
-	return &WebService{
-		engine: engine,
-		server: &http.Server{
-			Addr:    fmt.Sprintf(":%d", cfg.Port),
-			Handler: engine,
-		},
-		cfg: cfg,
+func (s *webService) Serve() error {
+	err := s.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
 	}
-}
-
-func (w *WebService) Serve() error {
-	go w.server.ListenAndServe()
-	return nil
-}
-
-func (w *WebService) Shutdown(ctx context.Context) error {
-	shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	return w.server.Shutdown(shutdownCtx)
-}
-
-func (w *WebService) Close() error {
-	return w.server.Close()
+	return err
 }
 
 func main() {
-	conf := &Config{}
-
-	meta := &mulan.Meta{
-		ID:          "com.example.demo",
-		Name:        "demo",
-		CNName:      "示例服务",
-		Description: "demo service",
-		Version:     "1.0.0",
-		Commit:      "dev",
-		BuildAt:     time.Now().Format(time.RFC3339),
+	var cfg struct {
+		Web struct {
+			Port int `json:"port"`
+		} `json:"web"`
 	}
+	cfg.Web.Port = 8080
+	app := mulan.New(&mulan.Meta{Name: "demo", Version: "1.0.0"}, &cfg)
 
-	app := mulan.New(meta, conf)
-
-	webSrv := NewWebService(&conf.Web)
-	app.AddService(webSrv)
-
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintln(w, "Hello, Mulan!")
+	})
+	app.SetPreInit(func(context.Context) error {
+		// 配置加载完成后再确定监听地址。
+		app.AddService(&webService{&http.Server{
+			Addr:              fmt.Sprintf("127.0.0.1:%d", cfg.Web.Port),
+			Handler:           mux,
+			ReadHeaderTimeout: 5 * time.Second,
+		}})
+		return nil
+	})
 	if err := app.Execute(context.Background()); err != nil {
 		panic(err)
 	}
@@ -165,13 +126,11 @@ func main() {
 
 ## 配置加载
 
-框架会按下面方式加载配置：
+### 配置来源与优先级
 
-### 配置文件优先级
+使用 `-c` 或 `--config` 指定配置文件，省略时在当前目录查找 `config.*`。同一键的取值优先级从高到低为 `viper.Set`（包括 Vault 注入）、已绑定且显式传入的命令行参数、环境变量、配置文件与默认值。
 
-1. 命令行参数指定 `-c` / `--config`
-2. 当前目录下默认配置文件 `config.*`
-3. 环境变量
+默认配置文件缺失时仍可使用环境变量和命令行参数。即使没有绑定 FlagSet，也可以按结构体的 `json` 字段名为嵌套配置设置环境变量。显式指定的文件无法读取，或配置文件格式有误时，`Execute` 会在启动服务前返回错误。
 
 ### 默认内置参数
 
@@ -190,7 +149,7 @@ go run . -d -d
 
 ## 环境变量规则
 
-执行 `app.Execute()` 时会自动设置环境变量绑定规则：
+执行根命令时，框架按配置结构体的 `json` 标签映射环境变量。
 
 - 前缀：`app.Name`
 - `.` 会转成 `_`
@@ -212,16 +171,6 @@ web:
 则可以通过环境变量覆盖：
 
 ```bash
-DEMO_WEB_PORT=8080
-```
-
-## .env 支持
-
-创建应用时会自动尝试加载当前目录下的 `.env` 文件。
-
-示例：
-
-```env
 DEMO_WEB_PORT=8080
 ```
 
@@ -262,7 +211,7 @@ app.AddService(webSrv, jobSrv, grpcSrv)
 app.AddCommand(cmd1, cmd2)
 ```
 
-注意：`version` 是内置命令，不能被重复注册。
+框架保留 `version` 和 `v`。使用 `app.SetVersionCmd(cmd)` 替换版本命令，传入 `nil` 可以恢复默认实现。内置版本命令使用 Cobra 输出流，支持 `app.RootCmd().SetOut(w)`。
 
 ### 添加 FlagSet
 
@@ -276,7 +225,7 @@ app.AddFlagSet(fs)
 app.BindFlags()
 ```
 
-如果你希望把命令行参数也映射到配置系统，可以显式调用这个方法。
+调用 `BindFlags()` 后，框架会在根命令完成解析时绑定本地和持久参数。可在 `AddFlagSet` 前后调用。省略时仅绑定内置的 `config` 和 `debug`。
 
 ### 启动前预处理
 
@@ -287,27 +236,15 @@ app.SetPreInit(func(ctx context.Context) error {
 })
 ```
 
-### 自定义日志
+## 服务生命周期
 
-```go
-app.SetLogger(logger)
-```
+1. 在调用 `Execute` 前完成命令、参数和钩子注册。服务可以提前注册，也可以在 `SetPreInit` 中根据最终配置创建。配置加载或预初始化失败会阻止服务启动。
+2. 框架并行调用各个服务的 `Serve()`。默认 CLI 允许服务在启动后台任务后返回 `nil`，此时仍会等待退出请求。直接调用 `ServeContext` 时，建议让服务的 `Serve()` 阻塞到自身工作结束。
+3. 收到 `SIGTERM` 或执行上下文被取消时，框架保留上下文中的值并创建独立超时，调用各服务的 `Shutdown(ctx)`。默认期限为 10 秒，可用 `Options.ShutdownTimeout` 修改。服务实现需要响应 `ctx.Done()`。调用方主动传给 `app.Shutdown(ctx)` 的上下文按原样使用。
+4. 收到中断信号或服务启动失败时，框架并行调用 `Close()`。外部也可以在运行期间调用 `Shutdown` 或 `Close` 结束等待。需要强制中断正在进行的优雅关闭时，可以调用 `Close`，服务实现应能处理这两个方法的并发调用。
+5. 同一实例重复并发执行命令或重复启动服务时返回 `mulan.ErrAlreadyRunning`。请在服务启动前完成注册，运行期间避免修改命令、配置和服务列表。
 
-## 生命周期说明
-
-默认执行逻辑大致如下：
-
-1. 创建 `App`
-2. 注册服务
-3. 加载配置
-4. 执行 `preInit`
-5. 调用所有服务的 `Serve()`
-6. 监听退出信号
-7. 收到信号后执行：
-   - `SIGTERM`：调用 `Shutdown(ctx)`
-   - 中断信号：调用 `Close()`
-
-这让服务既能支持快速退出，也能支持优雅关闭。
+若启动前上下文已经取消，框架直接返回上下文错误。运行中取消会保留取消错误和关闭错误。多项关闭失败按服务注册顺序合并，调用方可以通过 `errors.Is` 或 `errors.As` 检查。
 
 ## 推荐项目结构
 
@@ -346,25 +283,6 @@ type WebConfig struct {
     Port int `json:"port" yaml:"port"`
 }
 ```
-
-## 设计目标
-
-Mulan 不想替你决定业务逻辑怎么写，它主要解决的是“应用怎么启动”和“服务怎么统一管理”这类通用问题。
-
-它更适合做：
-
-- 项目入口层
-- 服务编排层
-- 配置装配层
-- 生命周期管理层
-
-## 注意事项
-
-- `Serve()` 建议尽快返回错误，避免吞错
-- `Shutdown(ctx)` 应尽量实现优雅关闭
-- `Close()` 适合兜底快速关闭
-- 配置结构体建议同时补上 `json` 和 `yaml` tag
-- 如果你需要将 flags 与配置系统联动，记得调用 `BindFlags()`
 
 ## 许可证
 

@@ -2,6 +2,8 @@
 
 `mulan-captcha` 提供带内存缓存、过期控制和一次性校验的图片验证码。默认全局实例是两位数算式验证码。
 
+`Draw` 和 `Get` 返回独立数据副本。要提前使验证码失效，请调用 `Remove(id)`。位数较大的算式使用任意精度整数，请按显示长度通过 `core.WithSize` 调整画布宽度。
+
 ## 安装与导入
 
 ```bash
@@ -89,7 +91,7 @@ func random.NewRandom(
 ) *random.Random
 ```
 
-`count <= 0` 时按 6 个字符处理。当前版本应传入非零字符集，例如：
+`count <= 0` 时按 6 个字符处理。使用按位或组合多个字符集。
 
 ```go
 captcha.SetGlobal(random.NewRandom(
@@ -98,7 +100,7 @@ captcha.SetGlobal(random.NewRandom(
 ))
 ```
 
-不要单独传 `random.LetterDigits`：当前代码中它是零值，不能启用数字字符集。
+单独传 `random.LetterDigits` 可生成纯数字验证码。旧配置的零值也会使用数字字符集。
 
 ### 可选项
 

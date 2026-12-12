@@ -1,6 +1,7 @@
 package apikey_test
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -9,6 +10,31 @@ import (
 
 	"github.com/mulan-go/mulan/auth/apikey"
 )
+
+func BenchmarkMiddlewareKeyLookup(b *testing.B) {
+	gin.SetMode(gin.TestMode)
+	for _, size := range []int{1, 1024} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			values := make([]string, size)
+			for i := range values {
+				values[i] = fmt.Sprintf("value-%04d", i)
+			}
+			r := gin.New()
+			r.GET("/", apikey.Mw(&apikey.Config{Values: values}), func(c *gin.Context) {
+				c.Status(http.StatusNoContent)
+			})
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("apikey", values[size-1])
+			w := httptest.NewRecorder()
+			for b.Loop() {
+				r.ServeHTTP(w, req)
+			}
+			if w.Code != http.StatusNoContent {
+				b.Fatalf("unexpected status %d", w.Code)
+			}
+		})
+	}
+}
 
 func newRouter(cfg *apikey.Config) *gin.Engine {
 	gin.SetMode(gin.TestMode)

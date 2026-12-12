@@ -1,6 +1,8 @@
 package session
 
 import (
+	"net/http"
+	"reflect"
 	"regexp"
 
 	"github.com/gin-gonic/gin"
@@ -52,6 +54,7 @@ func Init(cfg *Config) (gin.HandlerFunc, error) {
 		}
 		store, err := NewRedisStore(client, cfg.TTL)
 		if err != nil {
+			_ = client.Close()
 			return nil, err
 		}
 		mw = newMiddleware(name, store, cfg.HeaderOnly)
@@ -75,22 +78,28 @@ func Mw(name string, store Store, data ...Data) gin.HandlerFunc {
 }
 
 func newMiddleware(name string, store Store, headerOnly bool, data ...Data) gin.HandlerFunc {
+	newData := func() Data { return &DefaultData{} }
+	if len(data) > 0 && data[0] != nil {
+		// 自定义 Data 是原型，不能让多个请求共享同一可变实例。
+		if typ := reflect.TypeOf(data[0]); typ.Kind() == reflect.Pointer {
+			newData = func() Data { return reflect.New(typ.Elem()).Interface().(Data) }
+		} else {
+			newData = func() Data { return data[0] }
+		}
+	}
 	return func(c *gin.Context) {
 		// 提取token
 		token := extractToken(c, name, !headerOnly)
 		if token != "" && !tokenValid.MatchString(token) {
 			token = ""
 		}
-		// 创建或获取Data实例
-		var _data Data
-		if len(data) > 0 {
-			_data = data[0]
-			_data.Clear().SetToken(token)
-		} else {
-			_data = &DefaultData{Token_: token}
+		sess := NewSession(c.Request.Context(), store, newData().Clear().SetToken(token))
+		if sess.IsNil {
+			// 未命中存储的请求令牌不能用来创建新的会话。
+			token = ""
+			sess.token = ""
+			sess.data.SetToken("")
 		}
-		// 创建Session
-		sess := NewSession(c, store, _data)
 		c.Set(DefaultKey, sess)
 		c.Set(TokenKey, token)
 
@@ -99,14 +108,49 @@ func newMiddleware(name string, store Store, headerOnly bool, data ...Data) gin.
 			populateContext(c, sess.Data())
 		}
 
-		c.Next()
-
-		// 请求处理完后，如果 token 存在（可能是新生成的），设置到 Header 和 Cookie
-		if t := sess.Token(); t != "" {
-			c.Header("X-Token", t)
-			if !headerOnly {
-				c.SetCookie(name, t, sess.maxAge, "/", "", sess.secure, sess.httpOnly)
+		w := &sessionWriter{ResponseWriter: c.Writer}
+		w.beforeWrite = func() {
+			sess.mu.RLock()
+			valid, current := !sess.IsNil, sess.token
+			maxAge, secure, httpOnly := sess.maxAge, sess.secure, sess.httpOnly
+			sess.mu.RUnlock()
+			if valid {
+				c.Header("X-Token", current)
+				if !headerOnly {
+					c.SetCookie(name, current, maxAge, "/", "", secure, httpOnly)
+				}
+			} else if token != "" && !headerOnly {
+				c.SetCookie(name, "", -1, "/", "", secure, httpOnly)
 			}
 		}
+		c.Writer = w
+		c.Next()
+		w.prepare()
 	}
+}
+
+// Gin 的 Write 和 Flush 都可能立即提交响应头。
+type sessionWriter struct {
+	gin.ResponseWriter
+	beforeWrite func()
+}
+
+func (w *sessionWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *sessionWriter) prepare() {
+	if w.beforeWrite != nil {
+		w.beforeWrite()
+		w.beforeWrite = nil
+	}
+}
+
+func (w *sessionWriter) WriteHeaderNow() { w.prepare(); w.ResponseWriter.WriteHeaderNow() }
+func (w *sessionWriter) Flush()          { w.prepare(); w.ResponseWriter.Flush() }
+func (w *sessionWriter) Write(b []byte) (int, error) {
+	w.prepare()
+	return w.ResponseWriter.Write(b)
+}
+func (w *sessionWriter) WriteString(s string) (int, error) {
+	w.prepare()
+	return w.ResponseWriter.WriteString(s)
 }

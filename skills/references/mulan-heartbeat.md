@@ -170,6 +170,8 @@ func main() {
 
 ## HTTP 客户端示例
 
+`AutoRegister` 打开时，后台心跳收到 404 会在本次请求的超时范围内重新注册。手动调用 `Heartbeat` 时由调用方处理错误。客户端回调同步执行，回调内可取消启动上下文或通知其他协程停止客户端。
+
 ```go
 package main
 
@@ -186,6 +188,7 @@ func main() {
     client := hbhttp.NewClient(&hbhttp.ClientConfig{
         ServerURL:       "http://localhost:8080",
         ClientName:      "my-client",
+        AutoRegister:    true,
         HeartbeatPeriod: 10 * time.Second,
     })
 

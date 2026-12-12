@@ -129,19 +129,25 @@ func newMultiHandler(cfg *Config, resolved resolvedConfig) (*MultiHandler, error
 	adaptorEncoder := zapcore.NewJSONEncoder(jsonEncoderConfig())
 	consoleEncoder := newConsoleEncoder(resolved.format)
 
+	// A terminal or pipe is unbuffered and cannot be fsynced. Preserve Sync
+	// for regular files when stdout is redirected to disk.
+	var console zapcore.WriteSyncer = os.Stdout
+	if stat, err := os.Stdout.Stat(); err == nil && !stat.Mode().IsRegular() {
+		console = zapcore.AddSync(struct{ io.Writer }{os.Stdout})
+	}
 	handler := &MultiHandler{
 		cores: []zapcore.Core{
-			zapcore.NewCore(consoleEncoder, zapcore.Lock(os.Stdout), resolved.consoleLevel),
+			zapcore.NewCore(consoleEncoder, zapcore.Lock(console), resolved.consoleLevel),
 		},
 	}
 
-	for _, adaptorDSN := range cfg.Adaptors {
+	for i, adaptorDSN := range cfg.Adaptors {
 		core, closer, err := createAdaptorCore(adaptorDSN, adaptorEncoder, resolved.level)
 		if err != nil {
-			if closer != nil {
-				_ = closer.Close()
+			for _, opened := range handler.closers {
+				_ = opened.Close()
 			}
-			continue
+			return nil, fmt.Errorf("log adaptor %d: %w", i+1, err)
 		}
 		handler.cores = append(handler.cores, core)
 		if closer != nil {
@@ -178,9 +184,9 @@ func newConsoleEncoder(format string) zapcore.Encoder {
 func createAdaptorCore(dsn string, encoder zapcore.Encoder, lvl zapcore.Level) (zapcore.Core, io.Closer, error) {
 	schema, _, ok := strings.Cut(dsn, "://")
 	if !ok {
-		return nil, nil, fmt.Errorf("invalid adaptor DSN: %s", dsn)
+		return nil, nil, fmt.Errorf("invalid adaptor DSN")
 	}
-	switch schema {
+	switch strings.ToLower(schema) {
 	case "file":
 		opts, err := parseFileOptions(dsn)
 		if err != nil {

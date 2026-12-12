@@ -279,7 +279,7 @@ pwd := passwd.Generate(16, passwd.All)
 - 数字
 - 特殊字符
 
-密码包含的类型越多，强度越高。
+没有匹配的字符类型时返回 `Weak`，一种返回 `Low`，两种返回 `Medium`，三种及以上返回 `High`。
 
 例如：
 
@@ -301,7 +301,7 @@ _ = strength
 
 ## 生成密码说明
 
-`passwd.Generate(length, c)` 会按给定组合随机生成密码。
+`passwd.Generate(length, c)` 使用 `crypto/rand` 从允许的字符中随机抽取，不保证每类字符都会出现。长度小于 1 或未选择任何字符类型时返回空字符串。
 
 例子：
 

@@ -53,11 +53,8 @@ func (s *ShardedMemStore) Get(ctx context.Context, token string) (Data, error) {
 
 // Save 保存token数据
 func (s *ShardedMemStore) Save(ctx context.Context, v Data, lifetime ...time.Duration) error {
-	token := v.Token()
-	if token == "" {
-		token = v.New()
-	}
-	return s.getShard(token).Save(ctx, v, lifetime...)
+	data := dataForSave(v)
+	return s.getShard(data.Token()).save(data, lifetime...)
 }
 
 var _ Store = (*ShardedMemStore)(nil)

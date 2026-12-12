@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,7 +36,7 @@ func NewRedisStore(client *redis.Client, opts ...core.StoreOption) *RedisStore {
 		stopCh: make(chan struct{}),
 	}
 
-	if cfg.AutoCleanup {
+	if cfg.AutoCleanup && cfg.CleanupInterval > 0 {
 		s.startCleanup()
 	}
 
@@ -43,6 +45,10 @@ func NewRedisStore(client *redis.Client, opts ...core.StoreOption) *RedisStore {
 
 // key 生成完整的 Redis key
 func (s *RedisStore) key(clientID string) string {
+	// Escape the index name and its escaped forms without changing ordinary keys.
+	if strings.TrimLeft(clientID, "~") == "index" {
+		clientID = "~" + clientID
+	}
 	return s.cfg.KeyPrefix + clientID
 }
 
@@ -86,7 +92,7 @@ func (s *RedisStore) Register(ctx context.Context, client *core.ClientInfo) erro
 		return err
 	}
 
-	pipe := s.client.Pipeline()
+	pipe := s.client.TxPipeline()
 	pipe.Set(ctx, s.key(client.ID), data, 0)
 	pipe.SAdd(ctx, s.indexKey(), client.ID)
 	_, err = pipe.Exec(ctx)
@@ -100,20 +106,16 @@ func (s *RedisStore) Unregister(ctx context.Context, clientID string) error {
 		return core.ErrStoreClosed
 	}
 
-	exists, err := s.client.Exists(ctx, s.key(clientID)).Result()
-	if err != nil {
+	pipe := s.client.TxPipeline()
+	deleted := pipe.Del(ctx, s.key(clientID))
+	pipe.SRem(ctx, s.indexKey(), clientID)
+	if _, err := pipe.Exec(ctx); err != nil {
 		return err
 	}
-	if exists == 0 {
+	if deleted.Val() == 0 {
 		return core.ErrClientNotFound
 	}
-
-	pipe := s.client.Pipeline()
-	pipe.Del(ctx, s.key(clientID))
-	pipe.SRem(ctx, s.indexKey(), clientID)
-	_, err = pipe.Exec(ctx)
-
-	return err
+	return nil
 }
 
 // Heartbeat 更新心跳
@@ -121,39 +123,42 @@ func (s *RedisStore) Heartbeat(ctx context.Context, clientID string, metadata ma
 	if s.isClosed() {
 		return core.ErrStoreClosed
 	}
-
-	data, err := s.client.Get(ctx, s.key(clientID)).Bytes()
-	if err != nil {
-		if err == redis.Nil {
-			return core.ErrClientNotFound
+	key := s.key(clientID)
+	// On contention reread the latest metadata. Never recreate a removed client.
+	for range 8 {
+		err := s.client.Watch(ctx, func(tx *redis.Tx) error {
+			data, err := tx.Get(ctx, key).Bytes()
+			if err == redis.Nil {
+				return core.ErrClientNotFound
+			}
+			if err != nil {
+				return err
+			}
+			var client core.ClientInfo
+			if err := json.Unmarshal(data, &client); err != nil {
+				return err
+			}
+			client.LastHeartbeat = time.Now()
+			client.Status = core.StatusOnline
+			if client.Metadata == nil && metadata != nil {
+				client.Metadata = make(map[string]string)
+			}
+			maps.Copy(client.Metadata, metadata)
+			updated, err := json.Marshal(&client)
+			if err != nil {
+				return err
+			}
+			_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
+				p.Set(ctx, key, updated, 0)
+				return nil
+			})
+			return err
+		}, key)
+		if err != redis.TxFailedErr {
+			return err
 		}
-		return err
 	}
-
-	var client core.ClientInfo
-	if err := json.Unmarshal(data, &client); err != nil {
-		return err
-	}
-
-	client.LastHeartbeat = time.Now()
-	client.Status = core.StatusOnline
-
-	// 合并 metadata
-	if metadata != nil {
-		if client.Metadata == nil {
-			client.Metadata = make(map[string]string)
-		}
-		for k, v := range metadata {
-			client.Metadata[k] = v
-		}
-	}
-
-	newData, err := json.Marshal(&client)
-	if err != nil {
-		return err
-	}
-
-	return s.client.Set(ctx, s.key(clientID), newData, 0).Err()
+	return redis.TxFailedErr
 }
 
 // Get 获取单个客户端信息
@@ -178,8 +183,7 @@ func (s *RedisStore) Get(ctx context.Context, clientID string) (*core.ClientInfo
 	return &client, nil
 }
 
-// List 获取所有客户端列表
-func (s *RedisStore) List(ctx context.Context) ([]*core.ClientInfo, error) {
+func (s *RedisStore) records(ctx context.Context) ([]any, error) {
 	if s.isClosed() {
 		return nil, core.ErrStoreClosed
 	}
@@ -190,16 +194,18 @@ func (s *RedisStore) List(ctx context.Context) ([]*core.ClientInfo, error) {
 	}
 
 	if len(ids) == 0 {
-		return []*core.ClientInfo{}, nil
+		return nil, nil
 	}
 
-	// 批量获取所有客户端数据
-	keys := make([]string, len(ids))
 	for i, id := range ids {
-		keys[i] = s.key(id)
+		ids[i] = s.key(id)
 	}
+	return s.client.MGet(ctx, ids...).Result()
+}
 
-	values, err := s.client.MGet(ctx, keys...).Result()
+// List 获取所有客户端列表
+func (s *RedisStore) List(ctx context.Context) ([]*core.ClientInfo, error) {
+	values, err := s.records(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -221,22 +227,19 @@ func (s *RedisStore) List(ctx context.Context) ([]*core.ClientInfo, error) {
 
 // ListOnline 获取在线客户端列表
 func (s *RedisStore) ListOnline(ctx context.Context) ([]*core.ClientInfo, error) {
-	if s.isClosed() {
-		return nil, core.ErrStoreClosed
-	}
-
 	clients, err := s.List(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	timeout := s.cfg.DefaultTimeout
-	online := make([]*core.ClientInfo, 0, len(clients))
+	now := time.Now()
+	online := clients[:0]
 	for _, client := range clients {
-		if !client.IsExpired(timeout) {
+		if now.Sub(client.LastHeartbeat) <= s.cfg.DefaultTimeout {
 			online = append(online, client)
 		}
 	}
+	clear(clients[len(online):])
 
 	return online, nil
 }
@@ -257,16 +260,30 @@ func (s *RedisStore) Count(ctx context.Context) (int, error) {
 
 // CountOnline 获取在线客户端数
 func (s *RedisStore) CountOnline(ctx context.Context) (int, error) {
-	if s.isClosed() {
-		return 0, core.ErrStoreClosed
-	}
-
-	clients, err := s.ListOnline(ctx)
+	values, err := s.records(ctx)
 	if err != nil {
 		return 0, err
 	}
 
-	return len(clients), nil
+	// HTTP heartbeats include this count. Avoid rebuilding every client's
+	// metadata and allocating a list of client objects just to check expiry.
+	now := time.Now()
+	count := 0
+	for _, v := range values {
+		if v == nil {
+			continue
+		}
+		var record struct {
+			LastHeartbeat time.Time `json:"last_heartbeat"`
+		}
+		if err := json.Unmarshal([]byte(v.(string)), &record); err != nil {
+			continue
+		}
+		if now.Sub(record.LastHeartbeat) <= s.cfg.DefaultTimeout {
+			count++
+		}
+	}
+	return count, nil
 }
 
 // Cleanup 清理超时客户端
@@ -282,11 +299,36 @@ func (s *RedisStore) Cleanup(ctx context.Context, timeout time.Duration) (int, e
 
 	cleaned := 0
 	for _, client := range clients {
-		if client.IsExpired(timeout) {
-			if err := s.Unregister(ctx, client.ID); err == nil {
-				cleaned++
-			}
+		if !client.IsExpired(timeout) {
+			continue
 		}
+		key := s.key(client.ID)
+		err := s.client.Watch(ctx, func(tx *redis.Tx) error {
+			data, err := tx.Get(ctx, key).Bytes()
+			if err != nil {
+				return err
+			}
+			var current core.ClientInfo
+			if err := json.Unmarshal(data, &current); err != nil {
+				return err
+			}
+			if !current.IsExpired(timeout) {
+				return redis.TxFailedErr
+			}
+			_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
+				p.Del(ctx, key)
+				p.SRem(ctx, s.indexKey(), client.ID)
+				return nil
+			})
+			return err
+		}, key)
+		if err == redis.TxFailedErr || err == redis.Nil {
+			continue
+		}
+		if err != nil {
+			return cleaned, err
+		}
+		cleaned++
 	}
 
 	return cleaned, nil

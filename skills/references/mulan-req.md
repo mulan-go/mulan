@@ -34,7 +34,7 @@ import "github.com/mulan-go/mulan/req"
 4. 默认值处理
 5. 结构体验证
 
-只要某一步出错，就直接返回错误。
+严格模式会返回解码错误，包括查询参数中的非法百分号转义。JSON、普通表单和 GET 请求在各来源合并并填充默认值后统一校验一次。对于 multipart 和其他由 Gin 处理的格式，Gin 解码时还可能先行校验。
 
 ```go
 func Bind(c *gin.Context, obj any) error
@@ -48,7 +48,7 @@ func Bind(c *gin.Context, obj any) error
 
 - 会尝试从多个来源绑定数据
 - 忽略各来源的绑定错误
-- 最终只返回默认值处理或结构体验证错误
+- 绑定目标应为非空指针或已初始化的 map。有效目标只返回默认值处理或结构体验证错误
 
 适合一个请求结构体同时承接多个来源时使用。
 
@@ -166,6 +166,7 @@ func HandleSearch(c *gin.Context) {
 
 - `json:"field"`：绑定 JSON Body
 - `form:"field"`：绑定 Query/Form
+- `default:"20"` 在校验前为零值字段填充默认值，包含指向零值的标量指针
 - `uri:"field"`：绑定路径参数
 - `binding:"required"`：必填
 - `binding:"min=1,max=10"`：长度或数值范围

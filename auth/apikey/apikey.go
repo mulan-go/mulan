@@ -49,11 +49,9 @@ func Mw(cfg *Config) func(*gin.Context) {
 		if current == "" {
 			current = strings.TrimSpace(strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer "))
 		}
-		for apikey := range apikeys {
-			if apikey == current {
-				c.Next()
-				return
-			}
+		if _, ok := apikeys[current]; ok {
+			c.Next()
+			return
 		}
 		c.AbortWithStatus(401)
 	}

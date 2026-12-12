@@ -1,6 +1,7 @@
 package oauth2
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -164,9 +165,15 @@ func (a *Client) Config() Config {
 }
 
 func (a *Client) OAuth2Config() xoauth2.Config {
-	cfg := a.oauth2Config
-	cfg.Scopes = append([]string(nil), a.oauth2Config.Scopes...)
-	return cfg
+	// Exchange initializes the upstream config's private cache concurrently.
+	cfg := &a.oauth2Config
+	return xoauth2.Config{
+		ClientID:     cfg.ClientID,
+		ClientSecret: cfg.ClientSecret,
+		Endpoint:     cfg.Endpoint,
+		RedirectURL:  cfg.RedirectURL,
+		Scopes:       append([]string(nil), cfg.Scopes...),
+	}
 }
 
 func RandomToken() (string, error) {
@@ -248,7 +255,7 @@ func (a *Client) Exchange(c *gin.Context) (*Result, error) {
 	}
 	token, err := a.oauth2Config.Exchange(a.context(c.Request.Context()), code, xoauth2.VerifierOption(payload.Verifier))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrExchange, err)
+		return nil, fmt.Errorf("%w: %w", ErrExchange, err)
 	}
 	return &Result{Token: token, ReturnTo: payload.ReturnTo, Nonce: payload.Nonce}, nil
 }
@@ -277,12 +284,12 @@ func (a *Client) UserInfo(ctx context.Context, token *xoauth2.Token, dst any) er
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.config.UserInfoURL, nil)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUserInfo, err)
+		return fmt.Errorf("%w: %w", ErrUserInfo, err)
 	}
 	token.SetAuthHeader(req)
 	resp, err := a.http().Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUserInfo, err)
+		return fmt.Errorf("%w: %w", ErrUserInfo, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
@@ -291,12 +298,12 @@ func (a *Client) UserInfo(ctx context.Context, token *xoauth2.Token, dst any) er
 	}
 	buf, err := io.ReadAll(io.LimitReader(resp.Body, maxUserInfoSize+1))
 	if err != nil {
-		return fmt.Errorf("%w: read response: %v", ErrUserInfo, err)
+		return fmt.Errorf("%w: read response: %w", ErrUserInfo, err)
 	}
 	if len(buf) > maxUserInfoSize {
 		return fmt.Errorf("%w: response exceeds %d bytes", ErrUserInfo, maxUserInfoSize)
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(buf)))
+	decoder := json.NewDecoder(bytes.NewReader(buf))
 	decoder.UseNumber()
 	if err := decoder.Decode(dst); err != nil {
 		return fmt.Errorf("%w: decode response: %v", ErrUserInfo, err)

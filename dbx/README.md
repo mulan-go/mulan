@@ -49,6 +49,12 @@ sqlite3://:memory:
 sqlite3://testdata/app.db
 ```
 
+`sqlite://` 与 `sqlite3://` 均可使用。绝对路径保留开头的斜杠，例如 `sqlite:///var/lib/app.db?mode=ro`。`Auto` 会解析配置副本，同一份配置可重复使用。
+
+`Auto` 会将文件路径和查询参数转换为 SQLite URI，确保 `mode=ro` 等选项传给驱动。文件名中的问号和井号分别写成 `%3F` 和 `%23`。
+
+私有内存库的每个连接都有独立的数据。使用 `sqlite3://:memory:` 时，连接池固定保留一个连接并停用连接寿命限制。事务内请使用事务对象执行查询，避免等待同一个连接。如果需要多连接共享内存库，可使用 `sqlite://file:demo?mode=memory&cache=shared`。此时保留配置的最大连接数，并至少允许一个空闲连接，避免连接回收后丢失数据。
+
 ---
 
 ## 快速开始
@@ -253,7 +259,7 @@ func main() {
 
 ## 默认行为说明
 
-库内部默认会设置一部分 GORM 配置：
+`Auto` 和未指定 GORM 配置的 `New` 使用以下默认值。传入自定义 `*gorm.Config` 会覆盖默认配置，若要保留这些值，可先调用 `dbx.DefaultConfig()` 再设置需要修改的字段。
 
 - `QueryFields: true`
 - `DisableForeignKeyConstraintWhenMigrating: true`

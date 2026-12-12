@@ -29,6 +29,7 @@ type FileOptions struct {
 
 // HTTPOptions HTTP 适配器选项
 type HTTPOptions struct {
+	CAFile     string        // 额外信任的 PEM 证书文件
 	URL        string        // HTTP URL
 	Timeout    time.Duration // 超时时间
 	BufferSize int           // 缓冲区大小
@@ -43,7 +44,7 @@ type HTTPOptions struct {
 func parseFileOptions(dsn string) (*FileOptions, error) {
 	u, err := url.Parse(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("invalid file DSN: %w", err)
+		return nil, fmt.Errorf("invalid file DSN")
 	}
 	if u.Scheme != "file" {
 		return nil, fmt.Errorf("invalid scheme for file: %s", u.Scheme)
@@ -56,7 +57,10 @@ func parseFileOptions(dsn string) (*FileOptions, error) {
 		Compress:   "none",            // 默认不压缩
 		Level:      zapcore.InfoLevel, // 默认 info 级别
 	}
-	query := u.Query()
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("invalid file adaptor query")
+	}
 	// 解析 max-size
 	if v := query.Get("max-size"); v != "" {
 		size, err := parseSizeString(v)
@@ -70,6 +74,9 @@ func parseFileOptions(dsn string) (*FileOptions, error) {
 		backups, err := strconv.Atoi(v)
 		if err != nil {
 			return nil, fmt.Errorf("invalid max-backups: %w", err)
+		}
+		if backups < 0 {
+			return nil, fmt.Errorf("max-backups cannot be negative")
 		}
 		opts.MaxBackups = backups
 	}
@@ -104,8 +111,8 @@ func parseFileOptions(dsn string) (*FileOptions, error) {
 // 格式: http://localhost:3000/logs?timeout=10s&buffer-size=1024&batch-size=100&max-retries=3
 func parseHTTPOptions(dsn string) (*HTTPOptions, error) {
 	u, err := url.Parse(dsn)
-	if err != nil {
-		return nil, fmt.Errorf("invalid HTTP DSN: %w", err)
+	if err != nil || u.Hostname() == "" {
+		return nil, fmt.Errorf("invalid HTTP DSN")
 	}
 
 	if u.Scheme != "http" && u.Scheme != "https" {
@@ -114,9 +121,10 @@ func parseHTTPOptions(dsn string) (*HTTPOptions, error) {
 
 	// 构建基础 URL (不带查询参数)
 	baseURL := &url.URL{
-		Scheme: u.Scheme,
-		Host:   u.Host,
-		Path:   u.Path,
+		Scheme:  u.Scheme,
+		Host:    u.Host,
+		Path:    u.Path,
+		RawPath: u.RawPath,
 	}
 
 	opts := &HTTPOptions{
@@ -128,7 +136,14 @@ func parseHTTPOptions(dsn string) (*HTTPOptions, error) {
 		Level:      zapcore.InfoLevel, // 默认 info 级别
 	}
 
-	query := u.Query()
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("invalid HTTP adaptor query")
+	}
+	opts.CAFile = query.Get("ca-file")
+	if opts.CAFile != "" && u.Scheme != "https" {
+		return nil, fmt.Errorf("ca-file requires HTTPS")
+	}
 
 	// 解析 timeout
 	if v := query.Get("timeout"); v != "" {
@@ -164,6 +179,9 @@ func parseHTTPOptions(dsn string) (*HTTPOptions, error) {
 			return nil, fmt.Errorf("invalid max-retries: %w", err)
 		}
 		opts.MaxRetries = retries
+	}
+	if opts.Timeout <= 0 || opts.BufferSize <= 0 || opts.BatchSize <= 0 || opts.MaxRetries < 0 {
+		return nil, fmt.Errorf("timeout, buffer-size and batch-size must be positive and max-retries cannot be negative")
 	}
 
 	// 解析 level

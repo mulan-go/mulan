@@ -2,8 +2,7 @@ package session_test
 
 import (
 	"context"
-	"encoding/json"
-	"io"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,85 +13,17 @@ import (
 	"github.com/mulan-go/mulan/auth/session"
 )
 
-// fsStoreTestHelper 提供测试辅助方法，用于在不修改 store-fs.go 的情况下测试文件存储
-type fsStoreTestHelper struct {
-	store *session.FsStore
-	dir   string
-}
-
-// newFsStoreTestHelper 创建测试辅助工具
-func newFsStoreTestHelper(dir string, maxAge ...int) (*fsStoreTestHelper, error) {
-	store, err := session.NewFsStore(dir, maxAge...)
-	if err != nil {
-		return nil, err
-	}
-	return &fsStoreTestHelper{
-		store: store,
-		dir:   dir,
-	}, nil
-}
-
-// Save 保存数据（直接调用 store.Save）
-func (h *fsStoreTestHelper) Save(ctx context.Context, v session.Data, lifetime ...time.Duration) error {
-	return h.store.Save(ctx, v, lifetime...)
-}
-
-// Get 获取数据（使用手动反序列化绕过接口类型问题）
-func (h *fsStoreTestHelper) Get(ctx context.Context, tokenStr string) (session.Data, error) {
-	// 构建文件路径（与 store-fs.go 中的 getFilePath 逻辑一致）
-	filePath := filepath.Join(h.dir, "ginx_auth_token_"+filepath.Base(tokenStr))
-
-	// 读取文件
-	rawJSON, err := os.ReadFile(filePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, session.ErrTokenNotFound
-		}
-		return nil, err
-	}
-
-	// 使用具体类型 *DefaultData 进行反序列化
-	var data struct {
-		Data   *session.DefaultData `json:"data"`
-		Expire time.Time            `json:"expire"`
-	}
-
-	if err := json.Unmarshal(rawJSON, &data); err != nil {
-		return nil, err
-	}
-
-	// 检查是否过期
-	if !data.Expire.IsZero() && data.Expire.Before(time.Now()) {
-		h.store.Clear(ctx, tokenStr)
-		return nil, session.ErrTokenExpired
-	}
-
-	return data.Data, nil
-}
-
-// Clear 清除数据（直接调用 store.Clear）
-func (h *fsStoreTestHelper) Clear(ctx context.Context, tokenStr string) error {
-	return h.store.Clear(ctx, tokenStr)
-}
-
 func TestTokenFs(t *testing.T) {
-	r := setupRouter(&session.Config{Driver: "fs", Dir: "/tmp/fs"})
-	// 构建返回值
-	w1 := httptest.NewRecorder()
-	req1, _ := http.NewRequest("GET", "/login", nil)
-	r.ServeHTTP(w1, req1)
-	rsp1 := w1.Result()
-	body, _ := io.ReadAll(rsp1.Body)
-	tokenStr := string(body)
-	t.Log(tokenStr)
-
-	req2, _ := http.NewRequest("GET", "/info", nil)
-	req2.Header.Set("Authorization", "Bearer "+tokenStr)
-	w2 := httptest.NewRecorder()
-	r.ServeHTTP(w2, req2)
-	rsp2 := w2.Result()
-	body, _ = io.ReadAll(rsp2.Body)
-	t.Log(string(body))
+	r := buildInitNameRouter(t, &session.Config{Driver: "fs", Dir: t.TempDir(), HeaderOnly: true})
+	login := httptest.NewRecorder()
+	r.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/login", nil))
+	me := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/me", nil)
+	req.Header.Set("Authorization", "Bearer "+login.Body.String())
+	r.ServeHTTP(me, req)
+	if me.Code != http.StatusOK || me.Body.String() != "tester" {
+		t.Fatalf("file session response: %d %s", me.Code, me.Body.String())
+	}
 }
 
 // TestFsStore_NewFsStore 测试创建存储实例
@@ -149,7 +80,7 @@ func TestFsStore_SaveAndGet(t *testing.T) {
 
 	t.Run("保存并获取基本数据", func(t *testing.T) {
 		dir := t.TempDir()
-		helper, err := newFsStoreTestHelper(dir)
+		store, err := session.NewFsStore(dir)
 		if err != nil {
 			t.Fatalf("创建存储失败: %v", err)
 		}
@@ -164,12 +95,12 @@ func TestFsStore_SaveAndGet(t *testing.T) {
 		tokenStr := data.New()
 
 		// 保存数据
-		if err := helper.Save(ctx, data); err != nil {
+		if err := store.Save(ctx, data); err != nil {
 			t.Fatalf("保存数据失败: %v", err)
 		}
 
 		// 获取数据
-		retrieved, err := helper.Get(ctx, tokenStr)
+		retrieved, err := store.Get(ctx, tokenStr)
 		if err != nil {
 			t.Fatalf("获取数据失败: %v", err)
 		}
@@ -202,7 +133,7 @@ func TestFsStore_SaveAndGet(t *testing.T) {
 
 	t.Run("保存带自定义生命周期的数据", func(t *testing.T) {
 		dir := t.TempDir()
-		helper, err := newFsStoreTestHelper(dir)
+		store, err := session.NewFsStore(dir)
 		if err != nil {
 			t.Fatalf("创建存储失败: %v", err)
 		}
@@ -213,12 +144,12 @@ func TestFsStore_SaveAndGet(t *testing.T) {
 
 		// 保存数据，1 秒后过期
 		lifetime := 1 * time.Second
-		if err := helper.Save(ctx, data, lifetime); err != nil {
+		if err := store.Save(ctx, data, lifetime); err != nil {
 			t.Fatalf("保存数据失败: %v", err)
 		}
 
 		// 立即获取应该成功
-		_, err = helper.Get(ctx, tokenStr)
+		_, err = store.Get(ctx, tokenStr)
 		if err != nil {
 			t.Fatalf("获取数据失败: %v", err)
 		}
@@ -227,7 +158,7 @@ func TestFsStore_SaveAndGet(t *testing.T) {
 		time.Sleep(1100 * time.Millisecond)
 
 		// 再次获取应该失败
-		_, err = helper.Get(ctx, tokenStr)
+		_, err = store.Get(ctx, tokenStr)
 		if err != session.ErrTokenExpired {
 			t.Errorf("期望 ErrTokenExpired 错误, 得到: %v", err)
 		}
@@ -235,7 +166,7 @@ func TestFsStore_SaveAndGet(t *testing.T) {
 
 	t.Run("保存空 Token 自动生成", func(t *testing.T) {
 		dir := t.TempDir()
-		helper, err := newFsStoreTestHelper(dir)
+		store, err := session.NewFsStore(dir)
 		if err != nil {
 			t.Fatalf("创建存储失败: %v", err)
 		}
@@ -244,7 +175,7 @@ func TestFsStore_SaveAndGet(t *testing.T) {
 		data.SetID(11111)
 		// 不设置 Token，应该自动生成
 
-		if err := helper.Save(ctx, data); err != nil {
+		if err := store.Save(ctx, data); err != nil {
 			t.Fatalf("保存数据失败: %v", err)
 		}
 
@@ -255,7 +186,7 @@ func TestFsStore_SaveAndGet(t *testing.T) {
 		}
 
 		// 应该能够获取
-		retrieved, err := helper.Get(ctx, tokenStr)
+		retrieved, err := store.Get(ctx, tokenStr)
 		if err != nil {
 			t.Fatalf("获取数据失败: %v", err)
 		}
@@ -266,7 +197,7 @@ func TestFsStore_SaveAndGet(t *testing.T) {
 
 	t.Run("更新已存在的 Token", func(t *testing.T) {
 		dir := t.TempDir()
-		helper, err := newFsStoreTestHelper(dir)
+		store, err := session.NewFsStore(dir)
 		if err != nil {
 			t.Fatalf("创建存储失败: %v", err)
 		}
@@ -277,19 +208,19 @@ func TestFsStore_SaveAndGet(t *testing.T) {
 		data.SetAccount("old_account")
 		tokenStr := data.New()
 
-		if err := helper.Save(ctx, data); err != nil {
+		if err := store.Save(ctx, data); err != nil {
 			t.Fatalf("保存数据失败: %v", err)
 		}
 
 		// 更新数据
 		data.SetAccount("new_account")
 		data.SetID(456)
-		if err := helper.Save(ctx, data); err != nil {
+		if err := store.Save(ctx, data); err != nil {
 			t.Fatalf("更新数据失败: %v", err)
 		}
 
 		// 获取并验证
-		retrieved, err := helper.Get(ctx, tokenStr)
+		retrieved, err := store.Get(ctx, tokenStr)
 		if err != nil {
 			t.Fatalf("获取数据失败: %v", err)
 		}
@@ -308,7 +239,7 @@ func TestFsStore_Clear(t *testing.T) {
 
 	t.Run("清除存在的 Token", func(t *testing.T) {
 		dir := t.TempDir()
-		helper, err := newFsStoreTestHelper(dir)
+		store, err := session.NewFsStore(dir)
 		if err != nil {
 			t.Fatalf("创建存储失败: %v", err)
 		}
@@ -317,17 +248,17 @@ func TestFsStore_Clear(t *testing.T) {
 		data := &session.DefaultData{}
 		data.SetID(123)
 		tokenStr := data.New()
-		if err := helper.Save(ctx, data); err != nil {
+		if err := store.Save(ctx, data); err != nil {
 			t.Fatalf("保存数据失败: %v", err)
 		}
 
 		// 清除数据
-		if err := helper.Clear(ctx, tokenStr); err != nil {
+		if err := store.Clear(ctx, tokenStr); err != nil {
 			t.Fatalf("清除数据失败: %v", err)
 		}
 
 		// 再次获取应该失败
-		_, err = helper.Get(ctx, tokenStr)
+		_, err = store.Get(ctx, tokenStr)
 		if err != session.ErrTokenNotFound {
 			t.Errorf("期望 ErrTokenNotFound 错误, 得到: %v", err)
 		}
@@ -335,13 +266,13 @@ func TestFsStore_Clear(t *testing.T) {
 
 	t.Run("清除不存在的 Token 不报错", func(t *testing.T) {
 		dir := t.TempDir()
-		helper, err := newFsStoreTestHelper(dir)
+		store, err := session.NewFsStore(dir)
 		if err != nil {
 			t.Fatalf("创建存储失败: %v", err)
 		}
 
 		// 清除不存在的 Token 不应该报错
-		err = helper.Clear(ctx, "non_existent_token")
+		err = store.Clear(ctx, "non_existent_token")
 		if err != nil {
 			t.Errorf("清除不存在的 Token 报错: %v", err)
 		}
@@ -349,24 +280,24 @@ func TestFsStore_Clear(t *testing.T) {
 
 	t.Run("重复清除同一个 Token", func(t *testing.T) {
 		dir := t.TempDir()
-		helper, err := newFsStoreTestHelper(dir)
+		store, err := session.NewFsStore(dir)
 		if err != nil {
 			t.Fatalf("创建存储失败: %v", err)
 		}
 
 		data := &session.DefaultData{}
 		tokenStr := data.New()
-		if err := helper.Save(ctx, data); err != nil {
+		if err := store.Save(ctx, data); err != nil {
 			t.Fatalf("保存数据失败: %v", err)
 		}
 
 		// 第一次清除
-		if err := helper.Clear(ctx, tokenStr); err != nil {
+		if err := store.Clear(ctx, tokenStr); err != nil {
 			t.Fatalf("第一次清除失败: %v", err)
 		}
 
 		// 第二次清除不应该报错
-		if err := helper.Clear(ctx, tokenStr); err != nil {
+		if err := store.Clear(ctx, tokenStr); err != nil {
 			t.Errorf("第二次清除报错: %v", err)
 		}
 	})
@@ -378,12 +309,12 @@ func TestFsStore_Get_Errors(t *testing.T) {
 
 	t.Run("获取不存在的 Token", func(t *testing.T) {
 		dir := t.TempDir()
-		helper, err := newFsStoreTestHelper(dir)
+		store, err := session.NewFsStore(dir)
 		if err != nil {
 			t.Fatalf("创建存储失败: %v", err)
 		}
 
-		_, err = helper.Get(ctx, "non_existent_token")
+		_, err = store.Get(ctx, "non_existent_token")
 		if err != session.ErrTokenNotFound {
 			t.Errorf("期望 ErrTokenNotFound 错误, 得到: %v", err)
 		}
@@ -391,7 +322,7 @@ func TestFsStore_Get_Errors(t *testing.T) {
 
 	t.Run("获取已过期的 Token", func(t *testing.T) {
 		dir := t.TempDir()
-		helper, err := newFsStoreTestHelper(dir)
+		store, err := session.NewFsStore(dir)
 		if err != nil {
 			t.Fatalf("创建存储失败: %v", err)
 		}
@@ -401,7 +332,7 @@ func TestFsStore_Get_Errors(t *testing.T) {
 
 		// 保存数据，100 毫秒后过期
 		lifetime := 100 * time.Millisecond
-		if err := helper.Save(ctx, data, lifetime); err != nil {
+		if err := store.Save(ctx, data, lifetime); err != nil {
 			t.Fatalf("保存数据失败: %v", err)
 		}
 
@@ -409,13 +340,13 @@ func TestFsStore_Get_Errors(t *testing.T) {
 		time.Sleep(150 * time.Millisecond)
 
 		// 获取应该返回过期错误
-		_, err = helper.Get(ctx, tokenStr)
+		_, err = store.Get(ctx, tokenStr)
 		if err != session.ErrTokenExpired {
 			t.Errorf("期望 ErrTokenExpired 错误, 得到: %v", err)
 		}
 
 		// 过期后文件应该被删除
-		_, err = helper.Get(ctx, tokenStr)
+		_, err = store.Get(ctx, tokenStr)
 		if err != session.ErrTokenNotFound {
 			t.Errorf("期望文件已被删除 (ErrTokenNotFound), 得到: %v", err)
 		}
@@ -426,7 +357,7 @@ func TestFsStore_Get_Errors(t *testing.T) {
 func TestFsStore_Concurrency(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	helper, err := newFsStoreTestHelper(dir)
+	store, err := session.NewFsStore(dir)
 	if err != nil {
 		t.Fatalf("创建存储失败: %v", err)
 	}
@@ -441,19 +372,19 @@ func TestFsStore_Concurrency(t *testing.T) {
 				data.SetID(uint64(id))
 				data.SetAccount("user_" + string(rune('0'+id)))
 				tokenStr := data.New()
-				if err := helper.Save(ctx, data); err != nil {
+				if err := store.Save(ctx, data); err != nil {
 					done <- err
 					return
 				}
 				// 立即读取验证
-				retrieved, err := helper.Get(ctx, tokenStr)
+				retrieved, err := store.Get(ctx, tokenStr)
 				if err != nil {
 					done <- err
 					return
 				}
 
 				if retrieved.ID() != uint64(id) {
-					done <- err
+					done <- fmt.Errorf("ID = %d, want %d", retrieved.ID(), id)
 					return
 				}
 
@@ -476,7 +407,7 @@ func TestFsStore_EdgeCases(t *testing.T) {
 
 	t.Run("Token 包含特殊字符路径安全", func(t *testing.T) {
 		dir := t.TempDir()
-		helper, err := newFsStoreTestHelper(dir)
+		store, err := session.NewFsStore(dir)
 		if err != nil {
 			t.Fatalf("创建存储失败: %v", err)
 		}
@@ -486,12 +417,12 @@ func TestFsStore_EdgeCases(t *testing.T) {
 		data.SetToken("../../../etc/passwd")
 		data.SetID(999)
 
-		if err := helper.Save(ctx, data); err != nil {
+		if err := store.Save(ctx, data); err != nil {
 			t.Fatalf("保存数据失败: %v", err)
 		}
 
 		// 验证文件在正确的目录下
-		retrieved, err := helper.Get(ctx, "../../../etc/passwd")
+		retrieved, err := store.Get(ctx, "../../../etc/passwd")
 		if err != nil {
 			t.Fatalf("获取数据失败: %v", err)
 		}
@@ -502,7 +433,7 @@ func TestFsStore_EdgeCases(t *testing.T) {
 
 	t.Run("空数据保存和读取", func(t *testing.T) {
 		dir := t.TempDir()
-		helper, err := newFsStoreTestHelper(dir)
+		store, err := session.NewFsStore(dir)
 		if err != nil {
 			t.Fatalf("创建存储失败: %v", err)
 		}
@@ -510,11 +441,11 @@ func TestFsStore_EdgeCases(t *testing.T) {
 		data := &session.DefaultData{}
 		tokenStr := data.New()
 
-		if err := helper.Save(ctx, data); err != nil {
+		if err := store.Save(ctx, data); err != nil {
 			t.Fatalf("保存空数据失败: %v", err)
 		}
 
-		retrieved, err := helper.Get(ctx, tokenStr)
+		retrieved, err := store.Get(ctx, tokenStr)
 		if err != nil {
 			t.Fatalf("获取空数据失败: %v", err)
 		}
@@ -533,7 +464,7 @@ func TestFsStore_EdgeCases(t *testing.T) {
 	t.Run("永不过期的 Token", func(t *testing.T) {
 		dir := t.TempDir()
 		// 创建 maxAge 为 0 的存储（永不过期）
-		helper, err := newFsStoreTestHelper(dir, 0)
+		store, err := session.NewFsStore(dir, 0)
 		if err != nil {
 			t.Fatalf("创建存储失败: %v", err)
 		}
@@ -542,7 +473,7 @@ func TestFsStore_EdgeCases(t *testing.T) {
 		data.SetID(777)
 		tokenStr := data.New()
 
-		if err := helper.Save(ctx, data); err != nil {
+		if err := store.Save(ctx, data); err != nil {
 			t.Fatalf("保存数据失败: %v", err)
 		}
 
@@ -550,7 +481,7 @@ func TestFsStore_EdgeCases(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 
 		// 应该仍然能获取
-		retrieved, err := helper.Get(ctx, tokenStr)
+		retrieved, err := store.Get(ctx, tokenStr)
 		if err != nil {
 			t.Fatalf("获取永久 Token 失败: %v", err)
 		}
@@ -561,7 +492,7 @@ func TestFsStore_EdgeCases(t *testing.T) {
 
 	t.Run("复杂数据类型", func(t *testing.T) {
 		dir := t.TempDir()
-		helper, err := newFsStoreTestHelper(dir)
+		store, err := session.NewFsStore(dir)
 		if err != nil {
 			t.Fatalf("创建存储失败: %v", err)
 		}
@@ -576,11 +507,11 @@ func TestFsStore_EdgeCases(t *testing.T) {
 		data.SetValues("map", map[string]interface{}{"key": "value"})
 		tokenStr := data.New()
 
-		if err := helper.Save(ctx, data); err != nil {
+		if err := store.Save(ctx, data); err != nil {
 			t.Fatalf("保存复杂数据失败: %v", err)
 		}
 
-		retrieved, err := helper.Get(ctx, tokenStr)
+		retrieved, err := store.Get(ctx, tokenStr)
 		if err != nil {
 			t.Fatalf("获取复杂数据失败: %v", err)
 		}

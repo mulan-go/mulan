@@ -7,9 +7,10 @@ import (
 type LetterType int
 
 const (
-	LetterDigits LetterType = iota << 2
-	LetterLower
-	LetterUpper
+	LetterDigits LetterType = 1
+	// Preserve the existing values for callers storing a letter mask.
+	LetterLower LetterType = 4
+	LetterUpper LetterType = 8
 
 	lowerLetters = "abcdefghijklmnopqrstuvwxyz"
 	upperLetters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -33,11 +34,11 @@ func randomGenerator(count int, lType LetterType) core.Generator {
 	if lType&LetterUpper != 0 {
 		letters += upperLetters
 	}
-	randomStr := func() string {
-		return string(core.RandomSpecialBytes(count, letters))
+	if letters == "" {
+		letters = digitLetters
 	}
 	return func() (content, result string) {
-		content = randomStr()
+		content = string(core.RandomSpecialBytes(count, letters))
 		return content, content
 	}
 }
@@ -46,14 +47,7 @@ func NewRandom(count int, letterType LetterType, opts ...core.Option) *Random {
 	if count <= 0 {
 		count = 6
 	}
-	c := core.DefaultCaptcha().
-		Options(
-			append(
-				opts,
-				core.WithGenerator(
-					randomGenerator(count, letterType),
-				),
-			)...,
-		).Init()
+	c := core.DefaultCaptcha().Options(opts...).
+		Options(core.WithGenerator(randomGenerator(count, letterType))).Init()
 	return &Random{Captcha: c}
 }

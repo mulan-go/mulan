@@ -6,8 +6,24 @@ import (
 	"testing"
 
 	"github.com/mulan-go/mulan/captcha"
+	"github.com/mulan-go/mulan/captcha/core"
 	"github.com/mulan-go/mulan/captcha/equation"
+	"github.com/mulan-go/mulan/captcha/random"
 )
+
+func TestConstructorsPreserveOptionSlice(t *testing.T) {
+	opts := make([]core.Option, 1, 2)
+	opts[0] = core.WithSize(84, 36)
+	equation.NewEquation(1, opts...)
+	if opts[:2][1] != nil {
+		t.Error("equation constructor overwrote caller's storage")
+	}
+	opts[:2][1] = nil
+	random.NewRandom(3, random.LetterDigits, opts...)
+	if opts[:2][1] != nil {
+		t.Error("random constructor overwrote caller's storage")
+	}
+}
 
 func TestCreate(t *testing.T) {
 	id, result, _ := captcha.Create()

@@ -30,7 +30,7 @@ func newCaptcha(w, h int) *captcha {
 
 // fillBkg 填充背景色
 func (img *captcha) fillBkg(c color.Color) *captcha {
-	draw.Draw(img, img.Bounds(), image.NewUniform(c), image.Point{}, draw.Over)
+	draw.Draw(img.RGBA, img.Bounds(), image.NewUniform(c), image.Point{}, draw.Over)
 	return img
 }
 
@@ -47,7 +47,7 @@ func (img *captcha) distort(_ /* deg */ int) *captcha {
 // drawText 绘制文本
 func (img *captcha) drawText(text string, fontSize int, fontFace font.Face, front color.Color) *captcha {
 	drawer := &font.Drawer{
-		Dst:  img,
+		Dst:  img.RGBA,
 		Src:  image.NewUniform(front),
 		Face: fontFace,
 		Dot:  fixed.P(0, fontSize),
@@ -55,27 +55,25 @@ func (img *captcha) drawText(text string, fontSize int, fontFace font.Face, fron
 	// 字符串居中
 	m := fontFace.Metrics()
 	b, _ := drawer.BoundString(text)
-	// 单个字符宽度
-	width := b.Max.X / fixed.I(len(text))
 	// 字符串水平居中
-	drawer.Dot.X = (fixed.I(img.width) - b.Max.X) / 2
+	drawer.Dot.X = (fixed.I(img.width) - b.Max.X - b.Min.X) / 2
 	// 字符串垂直居中
 	imgH := fixed.I(img.height)
-	intervalY := int32(imgH - m.Height)
-	baseY := imgH/2 + m.Height/4 + imgH - m.Height
+	intervalY := max(0, int32(imgH-m.Height))
+	// BoundString reports coordinates relative to the image, including the initial dot.
+	baseY := drawer.Dot.Y + (imgH-b.Max.Y-b.Min.Y)/2
 	// 绘制每个字符
 	for _, c := range text {
-		drawer.Dot.Y = baseY - fixed.Int26_6(rand.Int31n(intervalY*2))
+		drawer.Dot.Y = baseY + fixed.Int26_6(rand.Int31n(intervalY+1)-intervalY/2)
 		drawer.DrawString(string(c))
-		drawer.Dot.X += width
 	}
 	return img
 }
 
 // drawLines 绘制干扰线
 func (img *captcha) drawLines(n int) *captcha {
-	lx := img.width / 4
-	for i := 0; i <= n; i++ {
+	lx := max(1, img.width/4)
+	for i := range n {
 		x := rand.Intn(lx)
 		rx := rand.Intn(lx) + lx*3
 		y := rand.Intn(img.height)
@@ -131,8 +129,8 @@ func (img *captcha) drawLine(x0, y0, x1, y1 int, c color.Color) *captcha {
 
 // drawPoints 绘制干扰点
 func (img *captcha) drawPoints(n int) *captcha {
-	for i := 0; i <= n; i++ {
-		img.Set(rand.Intn(img.width)+1, rand.Intn(img.height)+1, randColor())
+	for range n {
+		img.SetRGBA(rand.Intn(img.width), rand.Intn(img.height), randColor())
 	}
 	return img
 }

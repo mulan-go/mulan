@@ -120,6 +120,8 @@ logger, err := log.NewWithConfig(&log.Config{
 
 ## 适配器 DSN 格式
 
+任意适配器配置无效时，`NewWithConfig` 会返回带适配器序号的错误，并保留原有全局日志实例。
+
 ### 文件适配器
 
 **格式：** `file://<path>?<params>`
@@ -148,6 +150,8 @@ Adaptors: []string{
 - ✅ 支持 gzip 压缩
 - ✅ 按时间和数量自动清理
 
+关闭日志实例前请先停止写入。调用 `Close()` 后，文件和 HTTP 适配器会拒绝新日志，保留的旧实例也不会重新打开文件。
+
 ### HTTP 适配器
 
 **格式：** `http(s)://<host>/<path>?<params>`
@@ -168,7 +172,12 @@ Adaptors: []string{
 | `buffer-size` | int           | `1024` | 异步缓冲区大小（日志条数）               |
 | `batch-size`  | int           | `100`  | 批量发送大小（每批日志条数）             |
 | `max-retries` | int           | `3`    | 最大重试次数                             |
+| `ca-file` | string | 空 | HTTPS 使用的额外 CA 证书文件，PEM 格式 |
 | `level`       | string        | 继承全局 | 当前 HTTP 适配器的日志级别               |
+
+HTTPS 默认通过系统信任库校验证书。使用内部 CA 时可指定 `?ca-file=/etc/ssl/logs-ca.pem`。调用 `Sync()` 会等待已入队的日志发送，并报告发送失败。`Close()` 会在 `timeout` 指定的时间内排空队列，超时或发送失败时返回错误。
+
+推荐直接配置最终接收地址。HTTP 适配器仅跟随保留 POST 请求体的 307 和 308 重定向。301、302 和 303 会按投递失败处理，避免把没有日志内容的 GET 请求误判为成功。
 
 **特性：**
 - ✅ 异步批量发送

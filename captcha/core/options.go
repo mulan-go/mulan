@@ -14,8 +14,8 @@ func WithGenerator(generator Generator) Option {
 	return func(b *Captcha) { b.Generator = generator }
 }
 
-func WithSize(width, hight int) Option {
-	return func(b *Captcha) { b.height, b.width = hight, width }
+func WithSize(width, height int) Option {
+	return func(b *Captcha) { b.height, b.width = max(1, height), max(1, width) }
 }
 
 func WithBackground(color color.Color) Option {
@@ -39,7 +39,7 @@ func WithPoint(n int) Option {
 }
 
 func WithFontSize(size int) Option {
-	return func(b *Captcha) { b.fontSize = size }
+	return WithFontByte(fontData, size, 72)
 }
 
 func WithFont(fontFace font.Face, size int) Option {

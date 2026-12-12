@@ -1,9 +1,11 @@
 package oauth2_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,7 +17,31 @@ import (
 	"github.com/gin-gonic/gin"
 	authoauth2 "github.com/mulan-go/mulan/auth/oauth2"
 	"github.com/mulan-go/mulan/auth/session"
+	xoauth2 "golang.org/x/oauth2"
 )
+
+func TestUserInfoCancellation(t *testing.T) {
+	provider, _ := newOAuthProvider(t)
+	defer provider.Close()
+	_, client := newOAuthRouter(t, provider.URL)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var info map[string]any
+	err := client.UserInfo(ctx, &xoauth2.Token{AccessToken: "test"}, &info)
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, authoauth2.ErrUserInfo) {
+		t.Fatalf("lost cancellation or error classification: %v", err)
+	}
+}
+
+func TestOAuth2ConfigIndependentScopes(t *testing.T) {
+	_, client := newOAuthRouter(t, "https://provider.example")
+	cfg := client.OAuth2Config()
+	cfg.Scopes[0] = "updated"
+	next := client.OAuth2Config()
+	if next.Scopes[0] != "profile" || next.ClientID != "client-id" || next.Endpoint.TokenURL != "https://provider.example/token" {
+		t.Fatal("OAuth2 configuration copy lost or shared fields")
+	}
+}
 
 const testCookieSecret = "0123456789abcdef0123456789abcdef"
 
