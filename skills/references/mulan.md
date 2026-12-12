@@ -122,7 +122,10 @@ type PreInitFunc func(context.Context) error
 
 ```go
 mulan.New(meta *Meta, cfg any) *App
+mulan.NewWithOptions(meta *Meta, cfg any, opts Options) *App
 ```
+
+`New` 读取 `.env`，使用全局 Viper，并沿用创建时的 `zap.L()`。需要在同一进程运行多个应用时，为每个应用传入独立的配置对象和 `mulan.Options{}`。默认创建私有 Viper，跳过 `.env` 加载。也可以通过 `Viper`、`Logger` 和 `ShutdownTimeout` 指定依赖与优雅关闭时限。两个构造函数都不会替换全局 Zap 日志。
 
 示例：
 
@@ -172,7 +175,9 @@ app.BindFlags() *App
 app.Execute(ctx context.Context, action ...ActionFunc) error
 ```
 
-通常这是主函数的最后一步。
+根命令按顺序加载配置、执行预初始化并启动服务或自定义 action。子命令独立运行。`BindFlags` 可以在添加参数前后调用。
+
+已有配置并由外层程序处理信号时，调用 `app.ServeContext(ctx)` 直接运行服务。它在所有服务返回后结束，取消时执行优雅关闭。默认 CLI 还会等待正常返回的后台服务。运行期间可以调用 `app.Shutdown(ctx)` 或 `app.Close()` 结束等待。
 
 ---
 
@@ -192,91 +197,58 @@ app.Conf() any
 
 ## 快速开始
 
-最小示例：
+下面的服务使用标准库 `net/http`，默认监听 `127.0.0.1:8080`。在 `SetPreInit` 中创建服务器，可以使用配置文件或环境变量指定的端口。需要使用 Gin 时，可参考[组合 app 与 web 的示例](../../README.md#快速开始)。
 
 ```go
 package main
 
 import (
-    "context"
-    "errors"
-    "fmt"
-    "net/http"
-    "time"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
 
-    "github.com/gin-gonic/gin"
-    "github.com/mulan-go/mulan/app"
+	"github.com/mulan-go/mulan/app"
 )
 
-type Config struct {
-    Web WebConfig `json:"web" yaml:"web"`
+type webService struct {
+	*http.Server
 }
 
-type WebConfig struct {
-    Port int `json:"port" yaml:"port"`
-}
-
-type WebService struct {
-    engine *gin.Engine
-    server *http.Server
-    cfg    *WebConfig
-}
-
-func NewWebService(cfg *WebConfig) *WebService {
-    engine := gin.Default()
-    engine.GET("/", func(c *gin.Context) {
-        c.String(200, "Hello, Mulan!")
-    })
-
-    return &WebService{
-        engine: engine,
-        server: &http.Server{
-            Addr:    fmt.Sprintf(":%d", cfg.Port),
-            Handler: engine,
-        },
-        cfg: cfg,
-    }
-}
-
-func (w *WebService) Serve() error {
-    err := w.server.ListenAndServe()
-    if errors.Is(err, http.ErrServerClosed) {
-        return nil
-    }
-    return err
-}
-
-func (w *WebService) Shutdown(ctx context.Context) error {
-    shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-    defer cancel()
-    return w.server.Shutdown(shutdownCtx)
-}
-
-func (w *WebService) Close() error {
-    return w.server.Close()
+func (s *webService) Serve() error {
+	err := s.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }
 
 func main() {
-    conf := &Config{}
+	var cfg struct {
+		Web struct {
+			Port int `json:"port"`
+		} `json:"web"`
+	}
+	cfg.Web.Port = 8080
+	app := mulan.New(&mulan.Meta{Name: "demo", Version: "1.0.0"}, &cfg)
 
-    meta := &mulan.Meta{
-        ID:          "com.example.demo",
-        Name:        "demo",
-        CNName:      "示例服务",
-        Description: "demo service",
-        Version:     "1.0.0",
-        Commit:      "dev",
-        BuildAt:     time.Now().Format(time.RFC3339),
-    }
-
-    app := mulan.New(meta, conf)
-
-    webSrv := NewWebService(&conf.Web)
-    app.AddService(webSrv)
-
-    if err := app.Execute(context.Background()); err != nil {
-        panic(err)
-    }
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintln(w, "Hello, Mulan!")
+	})
+	app.SetPreInit(func(context.Context) error {
+		// 配置加载完成后再确定监听地址。
+		app.AddService(&webService{&http.Server{
+			Addr:              fmt.Sprintf("127.0.0.1:%d", cfg.Web.Port),
+			Handler:           mux,
+			ReadHeaderTimeout: 5 * time.Second,
+		}})
+		return nil
+	})
+	if err := app.Execute(context.Background()); err != nil {
+		panic(err)
+	}
 }
 ```
 
@@ -410,7 +382,7 @@ DEMO_WEB_PORT=8080
 
 ## .env 支持
 
-创建应用后，会自动尝试读取当前目录下的 `.env` 文件。
+`mulan.New` 尝试读取当前目录下的 `.env` 文件。`NewWithOptions` 直接使用已有进程环境。
 
 示例：
 
@@ -448,7 +420,7 @@ go run . v
 
 如果没有显式传入 `Commit` 或 `BuildAt`，框架会尝试从构建信息里读取。
 
-需要自定义输出时，使用 `SetVersionCmd`；`AddCommand` 会拒绝同名的 `version` 命令。
+`AddCommand` 保留 `version` 与 `v`。可使用 `SetVersionCmd` 自定义输出。
 
 ```go
 app.SetVersionCmd(&cobra.Command{

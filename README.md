@@ -115,7 +115,7 @@ curl http://127.0.0.1:8080/version
 
 ## 配置
 
-`app` 支持配置文件、环境变量和命令行参数，并在创建应用时尝试加载当前目录下的 `.env`。
+`mulan.New` 尝试加载当前目录下的 `.env`，使用全局 Viper 并沿用现有 Zap 日志。需要独立配置或嵌入已有程序时，可使用 [`NewWithOptions` 和 `ServeContext`](app/README.md#选择启动方式)。
 
 上述示例可以使用以下 `config.yaml`：
 

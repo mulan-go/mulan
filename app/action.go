@@ -6,40 +6,57 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
-	"github.com/spf13/cobra"
+	"go.uber.org/zap"
 )
 
-func defaultAction(app *App) ActionFunc {
-	return func(cmd *cobra.Command, _ []string) error {
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-		defer signal.Stop(sig)
+func (app *App) serveWithSignals(ctx context.Context) error {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
 
-		ctx := cmd.Context()
-		results := app.startServices()
-		for {
-			select {
-			case err := <-results:
-				// A service may return nil after starting a background worker.
-				if err != nil {
-					return errors.Join(err, app.Close())
-				}
-			case <-ctx.Done():
-				return errors.Join(ctx.Err(), app.shutdownGracefully(ctx))
-			case signal := <-sig:
-				if signal == os.Interrupt {
-					return app.Close()
-				}
-				return app.shutdownGracefully(ctx)
-			}
-		}
+	var log *zap.Logger
+	if app.cli.debug > 0 {
+		log = app.log
 	}
+	return app.lifecycle.serve(ctx, signals, log)
 }
 
-func (app *App) shutdownGracefully(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	return app.Shutdown(ctx)
+func (g *serviceGroup) serve(ctx context.Context, signals <-chan os.Signal, log *zap.Logger) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	run, err := g.start(log)
+	if err != nil {
+		return err
+	}
+	defer g.active.Store(nil)
+
+	// The CLI also hosts services that return after launching background work.
+	// Direct callers wait only for the registered Serve methods to return.
+	for remaining := len(g.services); remaining > 0 || signals != nil; {
+		select {
+		case err := <-run.results:
+			if err != nil {
+				return run.fail(err)
+			}
+			remaining--
+		case <-run.stopped:
+			return run.stopErr
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), g.shutdownGracefully(ctx))
+		case sig := <-signals:
+			if sig == os.Interrupt {
+				return g.close()
+			}
+			return g.shutdownGracefully(ctx)
+		}
+	}
+	if run.stopping.Load() {
+		return run.waitForStop()
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(err, g.shutdownGracefully(ctx))
+	}
+	return nil
 }
